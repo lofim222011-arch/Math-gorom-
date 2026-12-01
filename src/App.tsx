@@ -19,7 +19,9 @@ import { TitleScreen } from './components/TitleScreen';
 import { TouchControls } from './components/TouchControls';
 import { soundEngine } from './game/audio';
 import { devilBrain } from './game/devilBrain';
+import { devilEvolution } from './game/devilEvolution';
 import { GameEngine } from './game/engine';
+import { homeVoiceEngine } from './game/homeVoiceEngine';
 import { getLevel } from './game/levels';
 import { VIEWPORT_HEIGHT, VIEWPORT_WIDTH } from './game/renderer';
 import { detectRecommendedGraphics, getDifficultyTier, WORLD_THEMES } from './game/themes';
@@ -52,6 +54,8 @@ function getInitialSettings(): GameSettings {
     sfxEnabled: true,
     musicEnabled: true,
     voiceEnabled: true,
+    voiceLanguage: 'bn',
+    voiceVolume: 0.85,
     screenShake: true,
     touchControls: 'auto',
     controlOpacity: 0.85,
@@ -62,9 +66,18 @@ function getInitialSettings(): GameSettings {
     const raw = localStorage.getItem(STORAGE_SETTINGS_KEY);
     if (!raw) return base;
     const parsed = JSON.parse(raw) as Partial<GameSettings>;
+    let voiceLanguage = parsed.voiceLanguage ?? 'bn';
+    const migratedKey = 'matha_gorom_bn_default_v1';
+    if (!localStorage.getItem(migratedKey)) {
+      if (voiceLanguage === 'auto') {
+        voiceLanguage = 'bn';
+      }
+      localStorage.setItem(migratedKey, '1');
+    }
     return {
       ...base,
       ...parsed,
+      voiceLanguage,
       graphics: {
         ...recommendedGraphics,
         ...(parsed.graphics || {}),
@@ -88,6 +101,7 @@ function loadStoredProgress(): PlayerProgress {
 export default function App() {
   const [screen, setScreen] = useState<GameScreen>('TITLE_MENU');
   const [returnScreen, setReturnScreen] = useState<GameScreen>('TITLE_MENU');
+  const [returningToHome, setReturningToHome] = useState(false);
   const [playerName, setPlayerName] = useState<string>(() => {
     try {
       return localStorage.getItem(STORAGE_NAME_KEY) || '';
@@ -203,10 +217,34 @@ export default function App() {
       settings.musicEnabled,
       settings.voiceEnabled
     );
-    if (screen === 'PLAYING' && settings.musicEnabled) {
-      soundEngine.startMusic();
+    homeVoiceEngine.setConfig({
+      enabled: settings.voiceEnabled,
+      language: settings.voiceLanguage,
+      volume: settings.voiceVolume,
+    });
+
+    if (screen !== 'TITLE_MENU' && screen !== 'SETTINGS') {
+      homeVoiceEngine.deactivate();
     }
-  }, [settings, screen]);
+
+    const isMenuContext =
+      screen === 'TITLE_MENU' ||
+      screen === 'NAME_ENTRY' ||
+      screen === 'WELCOME_ANIM' ||
+      ((screen === 'LEVEL_SELECT' || screen === 'RECORDS' || screen === 'SETTINGS' || screen === 'ABOUT') &&
+        returnScreen === 'TITLE_MENU');
+
+    if (!settings.musicEnabled || (isTouchDevice && isPortrait)) {
+      soundEngine.stopMusic();
+    } else if (screen === 'PLAYING') {
+      homeVoiceEngine.deactivate();
+      soundEngine.playGameplayMusic();
+    } else if (isMenuContext) {
+      soundEngine.playMenuMusic();
+    } else {
+      soundEngine.stopMusic();
+    }
+  }, [settings, screen, returnScreen, isTouchDevice, isPortrait]);
 
   const handleEngineDeath = useCallback((payload: DeathEventPayload) => {
     setDeathOverlay(payload);
@@ -337,12 +375,15 @@ export default function App() {
     );
 
     if (isActuallyPlaying && settings.musicEnabled) {
-      soundEngine.startMusic();
-    } else if (screen !== 'PLAYING' || blockedByPortrait) {
+      soundEngine.playGameplayMusic();
+    } else if (screen !== 'PLAYING' && screen !== 'TITLE_MENU' && returnScreen !== 'TITLE_MENU') {
+      soundEngine.stopMusic();
+    } else if (blockedByPortrait) {
       soundEngine.stopMusic();
     }
   }, [
     screen,
+    returnScreen,
     deathOverlay,
     levelClearData,
     isTouchDevice,
@@ -428,7 +469,10 @@ export default function App() {
       if (engineRef.current) {
         setAiDebugSnapshot(engineRef.current.getAIDebugSnapshot());
       } else {
-        setAiDebugSnapshot(devilBrain.getDebugSnapshot());
+        setAiDebugSnapshot({
+          ...devilBrain.getDebugSnapshot(),
+          evolution: devilEvolution.getDebugSummary(),
+        });
       }
     };
     poll();
@@ -475,35 +519,54 @@ export default function App() {
           playerName={playerName}
           sfxEnabled={settings.sfxEnabled}
           musicEnabled={settings.musicEnabled}
+          voiceEnabled={settings.voiceEnabled}
+          voiceLanguage={settings.voiceLanguage}
+          voiceVolume={settings.voiceVolume}
+          returningFromGame={returningToHome}
           onStart={handleStartFromTitle}
           onOpenLevelSelect={() => {
+            setReturningToHome(true);
             setReturnScreen('TITLE_MENU');
             setScreen('LEVEL_SELECT');
           }}
           onOpenRecords={() => {
+            setReturningToHome(true);
             setReturnScreen('TITLE_MENU');
             setScreen('RECORDS');
           }}
           onOpenSettings={() => {
+            setReturningToHome(true);
             setReturnScreen('TITLE_MENU');
             setScreen('SETTINGS');
           }}
           onOpenAbout={() => {
+            setReturningToHome(true);
             setReturnScreen('TITLE_MENU');
             setScreen('ABOUT');
           }}
-          onToggleSfx={() =>
+          onToggleSfx={() => {
+            soundEngine.unlock();
             setSettings((prev) => ({
               ...prev,
               sfxEnabled: !prev.sfxEnabled,
-            }))
-          }
-          onToggleMusic={() =>
-            setSettings((prev) => ({
-              ...prev,
-              musicEnabled: !prev.musicEnabled,
-            }))
-          }
+            }));
+          }}
+          onToggleMusic={() => {
+            soundEngine.unlock();
+            setSettings((prev) => {
+              const nextMusic = !prev.musicEnabled;
+              if (nextMusic) {
+                soundEngine.setPreferences(prev.sfxEnabled, true, prev.voiceEnabled);
+                soundEngine.playMenuMusic();
+              } else {
+                soundEngine.stopMusic();
+              }
+              return {
+                ...prev,
+                musicEnabled: nextMusic,
+              };
+            });
+          }}
         />
       )}
 
@@ -514,7 +577,10 @@ export default function App() {
           mode={screen === 'WELCOME_ANIM' ? 'welcome' : 'entry'}
           onSubmitName={handleSubmitName}
           onWelcomeDone={handleWelcomeDone}
-          onBack={() => setScreen('TITLE_MENU')}
+          onBack={() => {
+            setReturningToHome(true);
+            setScreen('TITLE_MENU');
+          }}
         />
       )}
 
@@ -710,7 +776,7 @@ export default function App() {
             setScreen('SETTINGS');
           }}
           onMainMenu={() => {
-            soundEngine.stopMusic();
+            setReturningToHome(true);
             setScreen('TITLE_MENU');
           }}
         />
@@ -760,6 +826,7 @@ export default function App() {
           }}
           onResetProgress={() => {
             devilBrain.resetProfile();
+            devilEvolution.reset();
             setProgress(DEFAULT_PROGRESS);
             setCurrentLevelId(1);
             setRunDeaths(0);
@@ -786,7 +853,10 @@ export default function App() {
             setReturnScreen('FINAL_VICTORY');
             setScreen('LEVEL_SELECT');
           }}
-          onMainMenu={() => setScreen('TITLE_MENU')}
+          onMainMenu={() => {
+            setReturningToHome(true);
+            setScreen('TITLE_MENU');
+          }}
         />
       )}
 
@@ -804,7 +874,11 @@ export default function App() {
           snapshot={aiDebugSnapshot}
           onResetMemory={() => {
             devilBrain.resetProfile();
-            setAiDebugSnapshot(devilBrain.getDebugSnapshot());
+            devilEvolution.reset();
+            setAiDebugSnapshot({
+              ...devilBrain.getDebugSnapshot(),
+              evolution: devilEvolution.getDebugSummary(),
+            });
           }}
           onClose={() => setShowAIDebug(false)}
         />

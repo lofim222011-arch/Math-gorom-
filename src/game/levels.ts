@@ -1,5 +1,6 @@
 import { devilBrain } from './devilBrain';
-import { expandStoryLevel, generateInfiniteLevel } from './generator';
+import { devilEvolution } from './devilEvolution';
+import { expandStoryLevel, generateInfiniteLevel, validateAndRepairLevel } from './generator';
 import { getDifficultyTier, getWorldThemeForLevel } from './themes';
 import type { LevelDef } from './types';
 
@@ -873,21 +874,71 @@ const LEVEL_CACHE = new Map<string, LevelDef>();
 export function getLevel(levelId: number): LevelDef {
   const safeId = Math.max(1, Math.floor(levelId));
   const profile = devilBrain.getProfile();
-  const cacheKey = `${safeId}:${devilBrain.getProfileVersion()}`;
+  const directive = devilEvolution.getDirective(safeId, profile);
+  const cacheKey = `${safeId}:${devilBrain.getProfileVersion()}:${devilEvolution.getVersion()}`;
   const cached = LEVEL_CACHE.get(cacheKey);
   if (cached) return cached;
 
   const built =
     safeId <= LEVELS.length
-      ? expandStoryLevel(LEVELS[safeId - 1], profile)
-      : generateInfiniteLevel(safeId, profile);
+      ? expandStoryLevel(LEVELS[safeId - 1], profile, directive)
+      : generateInfiniteLevel(safeId, profile, directive);
 
-  if (LEVEL_CACHE.size >= 12) {
+  if (LEVEL_CACHE.size >= 16) {
     const oldestKey = LEVEL_CACHE.keys().next().value;
     if (oldestKey !== undefined) LEVEL_CACHE.delete(oldestKey);
   }
   LEVEL_CACHE.set(cacheKey, built);
   return built;
+}
+
+/**
+ * Keeps the player's saved checkpoint platform anchored while swapping in newly evolved
+ * platforms, traps, doors, and triggers ahead of the checkpoint after an elimination.
+ */
+export function getEvolvedLevelFromCheckpoint(
+  prevLevel: LevelDef,
+  activeSpawn: { x: number; y: number }
+): LevelDef {
+  const fresh = getLevel(prevLevel.id);
+  const splitX = activeSpawn.x + 85;
+
+  const keptPlatforms = prevLevel.platforms.filter((p) => p.x + p.w <= splitX + 40);
+  const evolvedPlatforms = fresh.platforms.filter((p) => p.x > splitX);
+
+  const keptHazards = prevLevel.hazards.filter((h) => h.x < splitX);
+  const evolvedHazards = fresh.hazards.filter((h) => h.x >= splitX);
+
+  const evolvedDoors = fresh.doors.filter((d) => d.x >= splitX - 40);
+  const doors = evolvedDoors.length > 0 ? evolvedDoors : fresh.doors;
+
+  const stitchedForCheckpoint: LevelDef = {
+    ...fresh,
+    spawn: { ...activeSpawn },
+    platforms: [...keptPlatforms, ...evolvedPlatforms],
+    hazards: [...keptHazards, ...evolvedHazards],
+    doors,
+    checkpoints: [
+      ...(prevLevel.checkpoints ?? []).filter((c) => c.x <= splitX),
+      ...(fresh.checkpoints ?? []).filter((c) => c.x > splitX),
+    ],
+    gravityZones: [
+      ...(prevLevel.gravityZones ?? []).filter((g) => g.x + g.w <= splitX),
+      ...(fresh.gravityZones ?? []).filter((g) => g.x >= splitX - 20),
+    ],
+    buttons: [
+      ...(prevLevel.buttons ?? []).filter((b) => b.x < splitX),
+      ...(fresh.buttons ?? []).filter((b) => b.x >= splitX),
+    ],
+    triggers: [
+      ...(prevLevel.triggers ?? []).filter((t) => t.x < splitX),
+      ...(fresh.triggers ?? []).filter((t) => t.x >= splitX),
+    ],
+  };
+
+  const validated = validateAndRepairLevel(stitchedForCheckpoint);
+  validated.spawn = { ...prevLevel.spawn };
+  return validated;
 }
 
 export interface LevelSummaryInfo {

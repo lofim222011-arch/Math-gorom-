@@ -1,4 +1,4 @@
-import type { DeathReason } from './types';
+import type { DeathReason, PrankCategoryId } from './types';
 
 export interface TrollContext {
   reason: DeathReason;
@@ -11,33 +11,117 @@ export interface TrollContext {
   progressPct?: number;
   aiHabitDetected?: boolean;
   aiDecision?: string;
+  prankCategoryId?: PrankCategoryId;
+  prankVariationTitle?: string;
+  evolutionScore?: number;
 }
 
 const GENERAL_TROLL_TEMPLATES = [
+  'কিরে {NAME}, আবার ধরা খেলি! 😂',
+  'এইবারও বুদ্ধি কাজে লাগল না, {NAME}?',
+  'একই ভুল বারবার করিস কেন, {NAME}?',
+  'ভাবছিলি এবার জিতবি, {NAME}?',
+  'তোর জন্য নতুন ফাঁদ তৈরি হচ্ছে, {NAME}!',
   'কিরে {NAME}, নতুন ম্যাপেও একই অবস্থা! 😂',
   'এই লেভেল তোকে ছাড়বে না, {NAME}!',
   'আবার ভুল রাস্তা ধরলি, {NAME}!',
   'এতক্ষণ খেলেও শিক্ষা হলো না, {NAME}?',
   'ওস্তাদ, লাফটা তো দিলি—কিন্তু বুদ্ধিটা কোথায়?',
-  'এই লেভেলেই তোর মাথা গরম?',
-  'দরজা সামনে ছিল, তবুও হারলি!',
-  'তুই খেলছিস, নাকি গেম তোকে খেলাচ্ছে?',
+  'এই লেভেলেই তোর মাথা গরম, {NAME}?',
+  'দরজা সামনে ছিল, তবুও হারলি {NAME}!',
+  'তুই খেলছিস, নাকি গেম তোকে খেলাচ্ছে {NAME}?',
   'এত আত্মবিশ্বাস নিয়ে ঢুকেছিলি কেন, {NAME}?',
-  'আরেকটু হলেই হতো—নাহ, হতো না!',
+  'আরেকটু হলেই হতো—নাহ, তোর দ্বারা হতো না {NAME}!',
   '{NAME}, তোর হাত কি কাঁপছে নাকি?',
-  'দেখ, গেমটা হাসছে তোর দিকে তাকিয়ে!',
+  'দেখ {NAME}, গেমটা হাসছে তোর দিকে তাকিয়ে!',
   'এত সোজা ফাঁদে কেউ পা দেয়, {NAME}?',
-  'ধৈর্য ধর {NAME}, আরও বড় ম্যাপ অপেক্ষা করছে!',
-  'ভাই, এই গেমটা তোর ধৈর্যের শেষ পরীক্ষা নিচ্ছে!',
+  'ধৈর্য ধর {NAME}, পরের বার ফন্দি আরও গভীর!',
+  'ভাই {NAME}, এই গেম তোর ধৈর্যের শেষ পরীক্ষা নিচ্ছে!',
 ];
 
 const AI_ADAPTED_TEMPLATES = [
   'এই গেমটা তোর খেলার ধরন বুঝে ফেলেছে, {NAME}! 🧠',
-  'তুই প্রতিবার একই ছন্দে লাফাস, {NAME}—এআই সেটা ধরে ফেলেছে!',
+  'তুই প্রতিবার একই ছন্দে লাফাস, {NAME}—ডেভিল ব্রেইন ধরে ফেলেছে!',
   'তোর পরবর্তী চাল আগেই অনুমান করে ফেলেছিল ফাঁদটা, {NAME}! 😈',
   'একটা ফাঁদ আরেকটাকে তোর খবর পাঠিয়ে দিয়েছিল, {NAME}!',
-  'একই রুট বারবার নিলে গেম তো চালাকি করবেই, {NAME}!',
+  'একই রুট বারবার নিলে গেম তো চাল পাল্টাবেই, {NAME}!',
+  'তোর আগের মৃত্যু দেখেই এই নতুন চক্রান্ত বানানো হয়েছে, {NAME}!',
 ];
+
+const CATEGORY_TROLL_TEMPLATES: Record<PrankCategoryId, string[]> = {
+  invisible_trap: [
+    'চোখে দেখা যায় না—তাই বলে ফাঁদ ছিল না ভাবলি {NAME}?',
+    'অদৃশ্য কাঁটার ওপর ঠিক পা ফেলেছিস, সাবাস {NAME}!',
+  ],
+  fake_exit: [
+    'চকচকে দরজা দেখলেই ঢুকে পড়বি, {NAME}? ওটা ছিল টোপ!',
+    'আসল দরজা সরানো হয়েছে—এবার খুঁজতে থাক {NAME}!',
+  ],
+  disappearing_platform: [
+    'পায়ের নিচের মাটি বিশ্বাসঘাতকতা করল, {NAME}!',
+    'দাঁড়ানোর সময় ফুরিয়ে গেছিল, খেয়াল করেছিস {NAME}?',
+  ],
+  moving_platform: [
+    'প্ল্যাটফর্মটা তোকে দেখেই উল্টো ঘুরল, {NAME}! 😂',
+    'চলন্ত সেতুর তাল ধরতে পারলি না তো, {NAME}!',
+  ],
+  false_checkpoint: [
+    'সবুজ পতাকা দেখেই নিরাপদ ভাবলি {NAME}? বেইমান চেকপয়েন্ট!',
+    'সেভ করার বদলে নিজেই সেভ হয়ে গেলি ফাঁদে, {NAME}!',
+  ],
+  environmental_transformation: [
+    'আবহাওয়াও তোর বিরুদ্ধে চলে গেছে, {NAME}!',
+    'এক ঝটকা বাতাসেই তোর প্ল্যান উড়ে গেল, {NAME}!',
+  ],
+  fake_safe_zone: [
+    'বিশ্রাম নেওয়ার জায়গাটাই ছিল সবচেয়ে বড় ফাঁদ, {NAME}!',
+    'শান্ত দেখেই শান্তি পাবি ভেবেছিলি {NAME}?',
+  ],
+  unexpected_route: [
+    'চেনা রাস্তাটাই এবার অচেনা হয়ে গেছে, {NAME}!',
+    'সোজা পথ ছেড়ে একটু বাঁয়ে-ডানে ভাবলি না কেন {NAME}?',
+  ],
+  gravity_puzzle: [
+    'মাথা উল্টে গেছে নাকি জগত উল্টে গেছে, {NAME}?',
+    'নিউটনও তোর এই পতন দেখে হাসত, {NAME}!',
+  ],
+  timing_deception: [
+    'ঠিক এক সেকেন্ডের ভুলে খেলা শেষ, {NAME}!',
+    'তোর টাইমিং আর গেমের ফাঁদ—দুইয়ে মিলে দারুণ জুটি {NAME}!',
+  ],
+  multi_stage_trap: [
+    'একটা বাঁচালি তো পরেরটা ধরে ফেলল, কেমন লাগল {NAME}?',
+    'বহু-ধাপের চক্রান্তে একেবারে বন্দী হয়ে গেলি, {NAME}!',
+  ],
+  fake_victory: [
+    'জিতে গেলি ভেবে নাচছিলি {NAME}? এখনো ঢের বাকি!',
+    'বিজয়ের হাসি থামিয়ে দিলাম তো, {NAME}! 😈',
+  ],
+  illusion: [
+    'চোখের ধাঁধায় পড়ে আসল পথ হারালে এমনই হয়, {NAME}!',
+    'যা দেখছিস সব সত্যি না, {NAME}—এটাই মায়াজাল!',
+  ],
+  character_control: [
+    'হাত উল্টো চললে মাথাও গরম হয়, তাই না {NAME}?',
+    'বাম-ডান গুলিয়ে ফেলেছিস নাকি {NAME}?',
+  ],
+  ai_coordinated: [
+    'সব ফাঁদ মিলে তোর বিরুদ্ধে ষড়যন্ত্র করেছে, {NAME}!',
+    'এআই নেটওয়ার্ক এবার তোকে এক ইঞ্চিও ছাড় দেয়নি, {NAME}!',
+  ],
+  hidden_alternate_route: [
+    'আসল পথ তো লুকানো ছিল, সোজা পথে মরতে গেলি কেন {NAME}?',
+    'চোখের আড়ালের শর্টকাটটা খুঁজে পাসনি, {NAME}!',
+  ],
+  unexpected_level_transition: [
+    'এক মুহূর্তে সব নিয়ম বদলে গেল, ধরতে পারলি {NAME}?',
+    'ম্যাপটা তোর সামনেই রূপ বদলেছে, {NAME}!',
+  ],
+  reverse_expectation: [
+    'যা আশা করেছিলি তার ঠিক উল্টোটাই হয়েছে, {NAME}!',
+    'গেম তোর প্রতিটি অনুমান উল্টে দিয়েছে, {NAME}!',
+  ],
+};
 
 const CONTEXTUAL_TROLL_TEMPLATES: Record<DeathReason, string[]> = {
   spike: [
@@ -47,13 +131,13 @@ const CONTEXTUAL_TROLL_TEMPLATES: Record<DeathReason, string[]> = {
   ],
   pit: [
     'নিচে কি গুপ্তধন লুকানো ছিল, {NAME}?',
-    'প্ল্যাটফর্ম শেষ হয়ে গেছিল, খেয়াল করেছিস?',
+    'প্ল্যাটফর্ম শেষ হয়ে গেছিল, খেয়াল করেছিস {NAME}?',
     'গ্রেভিটি তোকে খুব ভালোবাসে, {NAME}!',
   ],
   fake_door: [
     'হা হা! নকল দরজায় কড়া নাড়লি, {NAME}!',
     'সব চকচকে দরজা আসল হয় না, {NAME}!',
-    'আবার ভুল রাস্তা ধরলি—ওটা তো ফাঁদ ছিল! 😂',
+    'আবার ভুল রাস্তা ধরলি {NAME}—ওটা তো ফাঁদ ছিল! 😂',
   ],
   troll_button: [
     'লাল বোতাম দেখলেই টিপতে হবে? সাবাস {NAME}!',
@@ -89,7 +173,7 @@ const CONTEXTUAL_TROLL_TEMPLATES: Record<DeathReason, string[]> = {
 
 const ATTEMPT_TROLL_TEMPLATES = [
   'কিরে {NAME}, একই লেভেলে {DEATHS} বার?! মাথা ঠান্ডা রাখ!',
-  '{DEATHS} বার মরেও হাল ছাড়িসনি—কিন্তু লেভেল {LEVEL} তোকে ছাড়বে না!',
+  '{DEATHS} বার মরেও হাল ছাড়িসনি {NAME}—কিন্তু লেভেল {LEVEL} তোকে ছাড়বে না!',
   'এতক্ষণ খেলেও শিক্ষা হলো না, {NAME}? ({DEATHS} মৃত্যু!)',
   '{NAME}, {TIER} মোডে {DEATHS} বার হারাটা কিন্তু রেকর্ডের দিকে যাচ্ছে! 😂',
 ];
@@ -101,7 +185,7 @@ const QUICK_FAIL_TEMPLATES = [
 ];
 
 const SLOW_PROGRESS_TEMPLATES = [
-  'এত আস্তে খেলে লাভ নেই {NAME}, ফাঁদ ঠিকই ধরবে!',
+  'এত আস্তে খেলে লাভ নেই {NAME}, নতুন ফাঁদ ঠিকই ধরবে!',
   'লেভেল {LEVEL}-এর {PCT}% এসে শেষ হয়ে গেলি, {NAME}! 😢',
   'আর মাত্র একটু পথ বাকি ছিল রে {NAME}!',
 ];
@@ -123,7 +207,7 @@ const IDLE_TAUNTS = [
 
 class TrollDeck {
   private lastMessages: string[] = [];
-  private readonly historyLimit = 14;
+  private readonly historyLimit = 28;
 
   private pickFromPool(pool: string[], ctx: Partial<TrollContext>): string {
     const cleanName = (ctx.playerName || '').trim() || 'বীর';
@@ -157,24 +241,42 @@ class TrollDeck {
     const timeSec = ctx.timeTakenSec ?? 10;
     const pct = ctx.progressPct ?? 0;
 
-    // Smart contextual routing
+    // Build priority pools while respecting anti-repetition across 28 recent calls
+    const categoryPool = ctx.prankCategoryId ? CATEGORY_TROLL_TEMPLATES[ctx.prankCategoryId] ?? [] : [];
+    const availableCategory = categoryPool.filter((t) => !this.lastMessages.includes(t));
+
     const roll = Math.random();
-    if (ctx.aiHabitDetected && roll < 0.34) {
-      return this.pickFromPool(AI_ADAPTED_TEMPLATES, ctx);
+    if (availableCategory.length > 0 && roll < 0.36) {
+      return this.pickFromPool(availableCategory, ctx);
     }
-    if (timeSec < 3.2 && roll < 0.48) {
-      return this.pickFromPool(QUICK_FAIL_TEMPLATES, ctx);
+    if (ctx.aiHabitDetected && roll < 0.52) {
+      const availAi = AI_ADAPTED_TEMPLATES.filter((t) => !this.lastMessages.includes(t));
+      if (availAi.length > 0) return this.pickFromPool(availAi, ctx);
     }
-    if (deathsHere >= 4 && roll < 0.4) {
-      return this.pickFromPool(ATTEMPT_TROLL_TEMPLATES, ctx);
+    if (timeSec < 3.2 && roll < 0.6) {
+      const availQuick = QUICK_FAIL_TEMPLATES.filter((t) => !this.lastMessages.includes(t));
+      if (availQuick.length > 0) return this.pickFromPool(availQuick, ctx);
     }
-    if ((pct >= 72 || timeSec > 32) && roll < 0.38) {
-      return this.pickFromPool(SLOW_PROGRESS_TEMPLATES, ctx);
+    if (deathsHere >= 4 && roll < 0.65) {
+      const availAtt = ATTEMPT_TROLL_TEMPLATES.filter((t) => !this.lastMessages.includes(t));
+      if (availAtt.length > 0) return this.pickFromPool(availAtt, ctx);
     }
-    if (roll < 0.65 && CONTEXTUAL_TROLL_TEMPLATES[ctx.reason]?.length > 0) {
-      return this.pickFromPool(CONTEXTUAL_TROLL_TEMPLATES[ctx.reason], ctx);
+    if ((pct >= 72 || timeSec > 32) && roll < 0.68) {
+      const availSlow = SLOW_PROGRESS_TEMPLATES.filter((t) => !this.lastMessages.includes(t));
+      if (availSlow.length > 0) return this.pickFromPool(availSlow, ctx);
     }
-    return this.pickFromPool(GENERAL_TROLL_TEMPLATES, ctx);
+    if (roll < 0.78 && CONTEXTUAL_TROLL_TEMPLATES[ctx.reason]?.length > 0) {
+      const availCtx = CONTEXTUAL_TROLL_TEMPLATES[ctx.reason].filter((t) => !this.lastMessages.includes(t));
+      if (availCtx.length > 0) return this.pickFromPool(availCtx, ctx);
+    }
+
+    const combinedFallback = [
+      ...GENERAL_TROLL_TEMPLATES,
+      ...AI_ADAPTED_TEMPLATES,
+      ...categoryPool,
+      ...(CONTEXTUAL_TROLL_TEMPLATES[ctx.reason] ?? []),
+    ];
+    return this.pickFromPool(combinedFallback, ctx);
   }
 
   getLevelClearRoast(playerName: string): string {
@@ -183,6 +285,10 @@ class TrollDeck {
 
   getIdleTaunt(playerName: string): string {
     return this.pickFromPool(IDLE_TAUNTS, { playerName });
+  }
+
+  resetHistory(): void {
+    this.lastMessages = [];
   }
 }
 

@@ -1,5 +1,6 @@
 import { drawMascotCharacter, type CharacterAnimState } from './character';
 import type { WorldTheme } from './themes';
+import { HUNTER_CONFIGS } from './undergroundHunter';
 import type {
   CheckpointDef,
   DoorDef,
@@ -10,6 +11,7 @@ import type {
   SpikeDirection,
   TrapBrainState,
   TrollButtonDef,
+  UndergroundHunterState,
 } from './types';
 
 export const VIEWPORT_WIDTH = 960;
@@ -38,6 +40,9 @@ export interface RenderHazard extends HazardDef {
   popProgress: number;
   activated: boolean;
   revealFlash: number;
+  vx?: number;
+  enableTracking?: boolean;
+  hunterState?: UndergroundHunterState;
   aiState?: TrapBrainState;
 }
 
@@ -1111,6 +1116,8 @@ function drawHazard(
   if (h.kind === 'pop_spike' && !h.popped) return;
   if (h.stealth && !h.activated) return;
 
+  const isGroundHunter = h.kind === 'pop_spike' && h.dir === 'up' && h.enableTracking && h.hunterType;
+  const hunterCfg = isGroundHunter && h.hunterType ? HUNTER_CONFIGS[h.hunterType] : null;
   const scaleH = h.kind === 'pop_spike' ? Math.min(1.12, h.popProgress) : 1;
   const drawH = h.h * scaleH;
   const drawY = h.dir === 'up' ? h.y + h.h - drawH : h.y;
@@ -1119,12 +1126,81 @@ function drawHazard(
   ctx.save();
   ctx.globalAlpha = alpha;
 
+  // Post-emergence subtle scarred ground track across hunter's territory (never shown while underground)
+  if (
+    isGroundHunter &&
+    h.minX !== undefined &&
+    h.maxX !== undefined &&
+    h.maxX - h.minX > h.w + 10
+  ) {
+    const trackY = h.y + h.h;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(24, 24, 27, 0.78)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(h.minX + 4, trackY);
+    ctx.lineTo(h.maxX - 4, trackY);
+    ctx.stroke();
+
+    if (hunterCfg) {
+      ctx.strokeStyle = hunterCfg.accentColor;
+      ctx.globalAlpha = h.hunterState === 'hunting' ? 0.28 : 0.14;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 6]);
+      ctx.beginPath();
+      ctx.moveTo(h.minX + 6, trackY);
+      ctx.lineTo(h.maxX - 6, trackY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.restore();
+  }
+
+  // Dramatic ground crack & displaced soil deformation during underground emergence
+  if (h.kind === 'pop_spike' && h.dir === 'up' && h.popProgress < 1) {
+    const groundY = h.y + h.h;
+    const crackSpread = (1 - h.popProgress * 0.35) * 14;
+    const cx = h.x + h.w / 2;
+    ctx.save();
+    ctx.fillStyle = '#292524';
+    ctx.beginPath();
+    ctx.ellipse(cx, groundY, h.w * 0.68, 4.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = hunterCfg ? hunterCfg.accentColor : '#ff2e4c';
+    ctx.globalAlpha = (1 - h.popProgress) * 0.85;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(cx - h.w * 0.5 - crackSpread, groundY + 1);
+    ctx.lineTo(cx - 5, groundY - 3);
+    ctx.lineTo(cx + 4, groundY + 2);
+    ctx.lineTo(cx + h.w * 0.5 + crackSpread, groundY + 1);
+    ctx.stroke();
+
+    // Displaced soil clods rising at the edge
+    ctx.fillStyle = '#57534e';
+    ctx.globalAlpha = (1 - h.popProgress * 0.5) * 0.9;
+    const lift = Math.sin(h.popProgress * Math.PI) * 8;
+    ctx.fillRect(h.x - 4, groundY - 3 - lift, 5, 4);
+    ctx.fillRect(h.x + h.w - 1, groundY - 4 - lift * 0.8, 5, 4);
+    ctx.restore();
+  }
+
   if (allowBloom || h.revealFlash > 0) {
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
     const flashBoost = h.revealFlash > 0 ? Math.min(0.55, h.revealFlash * 1.4) : 0;
     let glowRgba = `rgba(255, 46, 76, ${0.18 + flashBoost})`;
-    if (h.kind === 'boss_sweeper' || h.aiPersonality === 'chaos') {
+    if (hunterCfg && h.hunterState === 'hunting') {
+      glowRgba =
+        h.hunterType === 'adaptive_hunter'
+          ? `rgba(34, 255, 136, ${0.22 + flashBoost})`
+          : h.hunterType === 'stalker'
+            ? `rgba(192, 132, 252, ${0.22 + flashBoost})`
+            : h.hunterType === 'slow_hunter'
+              ? `rgba(251, 146, 60, ${0.22 + flashBoost})`
+              : `rgba(255, 46, 76, ${0.24 + flashBoost})`;
+    } else if (h.kind === 'boss_sweeper' || h.aiPersonality === 'chaos') {
       glowRgba = `rgba(168, 85, 247, ${0.22 + flashBoost})`;
     } else if (h.aiPersonality === 'predictor') {
       glowRgba = `rgba(34, 211, 238, ${0.2 + flashBoost})`;
@@ -1138,8 +1214,38 @@ function drawHazard(
 
   drawFacetedSpikes(ctx, h.x, drawY, h.w, drawH, h.dir, h.kind === 'boss_sweeper');
 
+  // Ground-crawler armored chassis & tracking sensor strip for active underground hunters
+  if (isGroundHunter && hunterCfg && h.popProgress >= 0.45) {
+    const baseY = drawY + drawH - 5;
+    ctx.save();
+    ctx.fillStyle = '#18181b';
+    ctx.fillRect(h.x - 1, baseY, h.w + 2, 5);
+    ctx.strokeStyle = '#3f3f46';
+    ctx.lineWidth = 0.9;
+    ctx.strokeRect(h.x - 1, baseY, h.w + 2, 5);
+
+    const vx = h.vx ?? 0;
+    const isMoving = Math.abs(vx) > 15;
+    const visorW = Math.max(8, h.w * 0.36);
+    const dirShift = isMoving ? Math.sign(vx) * (h.w * 0.22) : 0;
+    const visorX = h.x + h.w / 2 - visorW / 2 + dirShift;
+
+    ctx.fillStyle = hunterCfg.accentColor;
+    ctx.globalAlpha = isMoving ? 0.95 : 0.65;
+    ctx.fillRect(visorX, baseY + 1.5, visorW, 2);
+
+    // Subtle directional ground scrape spark at leading edge while tracking
+    if (isMoving && Math.sin(time * 36 + h.x) > 0) {
+      const leadX = vx > 0 ? h.x + h.w + 2 : h.x - 3;
+      ctx.fillStyle = hunterCfg.accentColor;
+      ctx.globalAlpha = 0.7;
+      ctx.fillRect(leadX, baseY + 3, 2, 2);
+    }
+    ctx.restore();
+  }
+
   // Subtle post-activation / visible AI personality node badge
-  if (h.aiPersonality && h.kind !== 'fake_spike') {
+  if (h.aiPersonality && h.kind !== 'fake_spike' && !isGroundHunter) {
     const cx = h.x + h.w / 2;
     const cy = h.dir === 'up' ? drawY + drawH - 3 : drawY + 3;
     const activeGlow = h.aiState === 'executing' || h.aiState === 'coordinating' || h.aiState === 'predicting';
@@ -1252,6 +1358,16 @@ function drawPlayerCharacter(
   const bottomY = player.gravityScale > 0 ? player.y + player.h : player.y;
   const lean = (player.vx / 270) * 0.14;
 
+  // Grounded contact shadow for crisp spatial grounding
+  if (player.onGround && player.animState !== 'defeat') {
+    ctx.save();
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+    ctx.beginPath();
+    ctx.ellipse(cx, bottomY + 1, 11 * player.scaleX, 2.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
   drawMascotCharacter(ctx, {
     x: cx,
     y: bottomY,
@@ -1267,5 +1383,6 @@ function drawPlayerCharacter(
     allowBloom,
     scarfPoints: player.scarfPoints,
     deathTimer: player.deathAnimTimer,
+    isSurprised: player.isSurprised,
   });
 }

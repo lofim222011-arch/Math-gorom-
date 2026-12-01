@@ -1,11 +1,39 @@
+export type MusicTrackMode = 'menu' | 'gameplay';
+
 class SoundEngine {
   private ctx: AudioContext | null = null;
   private sfxEnabled = true;
   private musicEnabled = true;
   private voiceEnabled = true;
+
+  private musicMasterGain: GainNode | null = null;
   private musicInterval: number | null = null;
+  private musicStopTimeout: number | null = null;
   private musicStep = 0;
   private musicBaseHz = 110;
+  private activeTrack: MusicTrackMode | null = null;
+  private desiredTrack: MusicTrackMode | null = null;
+  private musicDucking = false;
+
+  getSharedAudioContext(): AudioContext | null {
+    return this.ensureCtx();
+  }
+
+  setVoiceDucking(ducking: boolean): void {
+    if (this.musicDucking === ducking) return;
+    this.musicDucking = ducking;
+    if (!this.ctx || !this.musicMasterGain || !this.musicEnabled || this.musicInterval === null) {
+      return;
+    }
+    const now = this.ctx.currentTime;
+    const targetGain = ducking ? 0.36 : 0.85;
+    this.musicMasterGain.gain.cancelScheduledValues(now);
+    this.musicMasterGain.gain.setValueAtTime(
+      Math.max(0.0001, this.musicMasterGain.gain.value),
+      now
+    );
+    this.musicMasterGain.gain.linearRampToValueAtTime(targetGain, now + (ducking ? 0.16 : 0.45));
+  }
 
   private ensureCtx(): AudioContext | null {
     if (typeof window === 'undefined') return null;
@@ -20,6 +48,12 @@ class SoundEngine {
       if (this.ctx.state === 'suspended') {
         void this.ctx.resume().catch(() => {});
       }
+      if (!this.musicMasterGain && this.ctx) {
+        const gain = this.ctx.createGain();
+        gain.gain.setValueAtTime(0.0001, this.ctx.currentTime);
+        gain.connect(this.ctx.destination);
+        this.musicMasterGain = gain;
+      }
       return this.ctx;
     } catch {
       return null;
@@ -27,7 +61,20 @@ class SoundEngine {
   }
 
   unlock(): void {
-    this.ensureCtx();
+    const ctx = this.ensureCtx();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      void ctx
+        .resume()
+        .then(() => {
+          if (this.musicEnabled && this.desiredTrack && this.activeTrack !== this.desiredTrack) {
+            this.startMusic(this.desiredTrack);
+          }
+        })
+        .catch(() => {});
+    } else if (this.musicEnabled && this.desiredTrack && this.activeTrack !== this.desiredTrack) {
+      this.startMusic(this.desiredTrack);
+    }
   }
 
   setThemeBaseHz(hz: number): void {
@@ -39,7 +86,9 @@ class SoundEngine {
     this.musicEnabled = music;
     this.voiceEnabled = voice;
     if (!music) {
-      this.stopMusic();
+      this.stopMusic(0.45);
+    } else if (this.desiredTrack && this.activeTrack !== this.desiredTrack) {
+      this.startMusic(this.desiredTrack);
     }
   }
 
@@ -73,6 +122,20 @@ class SoundEngine {
     osc.stop(now + duration + 0.02);
   }
 
+  playUiClick(): void {
+    this.playTone(540, 760, 0.055, 'sine', 0.055, 0);
+  }
+
+  playMascotTap(): void {
+    this.playTone(340, 620, 0.09, 'triangle', 0.09, 0);
+    this.playTone(680, 920, 0.08, 'sine', 0.06, 0.05);
+  }
+
+  playLogoGlitch(): void {
+    this.playTone(420, 860, 0.08, 'sine', 0.065, 0);
+    this.playTone(190, 95, 0.11, 'sawtooth', 0.045, 0.03);
+  }
+
   playJump(): void {
     this.playTone(210, 480, 0.11, 'square', 0.08);
   }
@@ -91,6 +154,19 @@ class SoundEngine {
     // Sharp metallic spring-slice + deep punch
     this.playTone(145, 58, 0.16, 'sawtooth', 0.16, 0);
     this.playTone(760, 1460, 0.11, 'triangle', 0.12, 0.015);
+  }
+
+  playHunterEmerge(): void {
+    // Deep subterranean rumble + soil/stone fracture crack
+    this.playTone(92, 42, 0.28, 'sawtooth', 0.17, 0);
+    this.playTone(185, 68, 0.2, 'triangle', 0.13, 0.02);
+    this.playTone(620, 1280, 0.12, 'square', 0.09, 0.04);
+  }
+
+  playHunterScrape(): void {
+    // Subtle crisp ground-crawler friction tick while tracking
+    this.playTone(155, 95, 0.05, 'triangle', 0.032, 0);
+    this.playTone(320, 210, 0.04, 'sawtooth', 0.018, 0.01);
   }
 
   playFloorBreak(): void {
@@ -176,55 +252,199 @@ class SoundEngine {
     });
   }
 
-  startMusic(): void {
-    if (!this.musicEnabled || this.musicInterval !== null) return;
-    this.ensureCtx();
+  private scheduleMusicNote(
+    freq: number,
+    duration: number,
+    type: OscillatorType,
+    peakGain: number,
+    attack = 0.02,
+    filterHz?: number
+  ): void {
+    if (!this.ctx || !this.musicMasterGain || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const env = this.ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, now);
 
-    // Dark tense indie bassline ratios relative to theme musicBaseHz
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.linearRampToValueAtTime(peakGain, now + attack);
+    env.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+
+    if (filterHz) {
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(filterHz, now);
+      filter.Q.setValueAtTime(1.2, now);
+      osc.connect(filter);
+      filter.connect(env);
+    } else {
+      osc.connect(env);
+    }
+
+    env.connect(this.musicMasterGain);
+    osc.start(now);
+    osc.stop(now + duration + 0.05);
+  }
+
+  private clearMusicLoop(): void {
+    if (this.musicInterval !== null) {
+      window.clearInterval(this.musicInterval);
+      this.musicInterval = null;
+    }
+    this.activeTrack = null;
+  }
+
+  playMenuMusic(): void {
+    this.startMusic('menu');
+  }
+
+  playGameplayMusic(): void {
+    this.startMusic('gameplay');
+  }
+
+  startMusic(mode: MusicTrackMode = 'gameplay'): void {
+    this.desiredTrack = mode;
+    if (!this.musicEnabled) return;
+
+    const ctx = this.ensureCtx();
+    if (!ctx || !this.musicMasterGain) return;
+
+    if (this.musicStopTimeout !== null) {
+      window.clearTimeout(this.musicStopTimeout);
+      this.musicStopTimeout = null;
+    }
+
+    // If switching tracks smoothly, fade out brief interval then start target track
+    if (this.activeTrack && this.activeTrack !== mode) {
+      const now = ctx.currentTime;
+      this.musicMasterGain.gain.cancelScheduledValues(now);
+      this.musicMasterGain.gain.setValueAtTime(
+        Math.max(0.0001, this.musicMasterGain.gain.value),
+        now
+      );
+      this.musicMasterGain.gain.linearRampToValueAtTime(0.0001, now + 0.3);
+      this.clearMusicLoop();
+      this.musicStopTimeout = window.setTimeout(() => {
+        this.musicStopTimeout = null;
+        if (this.musicEnabled && this.desiredTrack === mode) {
+          this.startMusic(mode);
+        }
+      }, 310);
+      return;
+    }
+
+    if (this.musicInterval !== null && this.activeTrack === mode) {
+      // Ensure master gain is smoothly faded in
+      const now = ctx.currentTime;
+      this.musicMasterGain.gain.cancelScheduledValues(now);
+      this.musicMasterGain.gain.setValueAtTime(
+        Math.max(0.0001, this.musicMasterGain.gain.value),
+        now
+      );
+      const targetGain = this.musicDucking ? 0.36 : 0.85;
+      this.musicMasterGain.gain.linearRampToValueAtTime(targetGain, now + 0.9);
+      return;
+    }
+
+    this.activeTrack = mode;
+    this.musicStep = 0;
+
+    // Smooth cinematic fade-in on music master bus
+    const now = ctx.currentTime;
+    const targetGain = this.musicDucking ? 0.36 : 0.85;
+    this.musicMasterGain.gain.cancelScheduledValues(now);
+    this.musicMasterGain.gain.setValueAtTime(0.0001, now);
+    this.musicMasterGain.gain.linearRampToValueAtTime(targetGain, now + (mode === 'menu' ? 1.4 : 0.9));
+
+    if (mode === 'menu') {
+      // Dark mysterious indie ambient soundscape (D minor 9 -> Bb maj7 -> G minor 7 -> A7sus4)
+      const menuChords = [
+        [73.42, 146.83, 174.61, 220.0, 261.63], // Dm9
+        [58.27, 116.54, 174.61, 220.0, 293.66], // Bbmaj7
+        [49.0, 146.83, 196.0, 233.08, 293.66], // Gm7
+        [55.0, 110.0, 164.81, 220.0, 261.63], // Am/A7sus
+      ];
+      const shimmerArp = [587.33, 0, 523.25, 440.0, 0, 349.23, 440.0, 0, 659.25, 0, 587.33, 523.25, 0, 440.0, 392.0, 0];
+
+      const tickMenu = () => {
+        if (!this.musicEnabled || !this.ctx || this.ctx.state !== 'running') return;
+        const step = this.musicStep;
+
+        // Every 8 steps (3.6s), swell a warm low-passed atmospheric synth pad chord + sub drone
+        if (step % 8 === 0) {
+          const chord = menuChords[Math.floor(step / 8) % menuChords.length];
+          this.scheduleMusicNote(chord[0], 3.8, 'triangle', 0.065, 0.75, 220);
+          this.scheduleMusicNote(chord[1], 3.7, 'sawtooth', 0.022, 0.9, 440);
+          this.scheduleMusicNote(chord[2], 3.6, 'sine', 0.026, 1.0, 650);
+          this.scheduleMusicNote(chord[3], 3.5, 'triangle', 0.018, 1.1, 780);
+          this.scheduleMusicNote(chord[4], 3.4, 'sine', 0.014, 1.2, 900);
+        }
+
+        // Soft atmospheric electronic pulse on beat 0 & 4
+        if (step % 4 === 0) {
+          const chord = menuChords[Math.floor(step / 8) % menuChords.length];
+          this.scheduleMusicNote(chord[0] * 2, 0.42, 'sine', 0.032, 0.03, 380);
+        }
+
+        // Crystalline mysterious arpeggio shimmer
+        const arpNote = shimmerArp[step % shimmerArp.length];
+        if (arpNote > 0) {
+          this.scheduleMusicNote(arpNote, 0.72, 'sine', 0.018, 0.03, 1400);
+        }
+
+        this.musicStep++;
+      };
+
+      tickMenu();
+      this.musicInterval = window.setInterval(tickMenu, 450);
+      return;
+    }
+
+    // Gameplay Soundtrack: Tense rhythmic indie bassline + atmospheric counter-lead
     const bassRatios = [1, 1, 1.189, 1, 1.335, 1.189, 1.122, 0.891];
     const leadRatios = [0, 0, 4, 0, 0, 3.56, 0, 4.49];
 
     this.musicInterval = window.setInterval(() => {
       if (!this.musicEnabled || !this.ctx || this.ctx.state !== 'running') return;
       const idx = this.musicStep % bassRatios.length;
-      const now = this.ctx.currentTime;
       const base = this.musicBaseHz;
 
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-      osc.type = 'triangle';
-      osc.frequency.setValueAtTime(base * bassRatios[idx], now);
-      gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(0.045, now + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.17);
-      osc.connect(gain);
-      gain.connect(this.ctx.destination);
-      osc.start(now);
-      osc.stop(now + 0.19);
+      this.scheduleMusicNote(base * bassRatios[idx], 0.19, 'triangle', 0.048, 0.015, 760);
+
+      if (this.musicStep % 8 === 0) {
+        this.scheduleMusicNote(base * 1.5, 1.4, 'sine', 0.018, 0.25, 520);
+      }
 
       if (leadRatios[idx] > 0 && this.musicStep % 16 >= 8) {
-        const lOsc = this.ctx.createOscillator();
-        const lGain = this.ctx.createGain();
-        lOsc.type = 'sine';
-        lOsc.frequency.setValueAtTime(base * leadRatios[idx], now);
-        lGain.gain.setValueAtTime(0.0001, now);
-        lGain.gain.linearRampToValueAtTime(0.024, now + 0.01);
-        lGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.14);
-        lOsc.connect(lGain);
-        lGain.connect(this.ctx.destination);
-        lOsc.start(now);
-        lOsc.stop(now + 0.16);
+        this.scheduleMusicNote(base * leadRatios[idx], 0.16, 'sine', 0.025, 0.01);
       }
 
       this.musicStep++;
     }, 220);
   }
 
-  stopMusic(): void {
-    if (this.musicInterval !== null) {
-      window.clearInterval(this.musicInterval);
-      this.musicInterval = null;
+  stopMusic(fadeOutSec = 0.5): void {
+    this.desiredTrack = null;
+    if (this.musicStopTimeout !== null) {
+      window.clearTimeout(this.musicStopTimeout);
+      this.musicStopTimeout = null;
     }
+    if (!this.ctx || !this.musicMasterGain || this.musicInterval === null) {
+      this.clearMusicLoop();
+      return;
+    }
+    const now = this.ctx.currentTime;
+    this.musicMasterGain.gain.cancelScheduledValues(now);
+    this.musicMasterGain.gain.setValueAtTime(
+      Math.max(0.0001, this.musicMasterGain.gain.value),
+      now
+    );
+    this.musicMasterGain.gain.linearRampToValueAtTime(0.0001, now + fadeOutSec);
+    this.musicStopTimeout = window.setTimeout(() => {
+      this.musicStopTimeout = null;
+      this.clearMusicLoop();
+    }, Math.round(fadeOutSec * 1000) + 30);
   }
 
   speakTroll(text: string): void {

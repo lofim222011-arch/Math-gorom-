@@ -8,15 +8,25 @@ import {
   VolumeX,
   Music,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { drawMascotCharacter, type CharacterAnimState } from '../game/character';
+import { useCallback, useEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
+import {
+  drawMascotCharacter,
+  type CharacterAnimState,
+} from '../game/character';
+import { homeCharacterBrain } from '../game/homeCharacterBrain';
+import { homeVoiceEngine } from '../game/homeVoiceEngine';
 import { soundEngine } from '../game/audio';
-import { PWAInstallButton } from './PWAInstallButton';
+import type { VoiceLanguageMode } from '../game/types';
+import { LegendaryLogo } from './LegendaryLogo';
 
 interface TitleScreenProps {
   playerName: string;
   sfxEnabled: boolean;
   musicEnabled: boolean;
+  voiceEnabled: boolean;
+  voiceLanguage: VoiceLanguageMode;
+  voiceVolume: number;
+  returningFromGame?: boolean;
   onStart: () => void;
   onOpenLevelSelect: () => void;
   onOpenRecords: () => void;
@@ -26,20 +36,108 @@ interface TitleScreenProps {
   onToggleMusic: () => void;
 }
 
+interface ButtonRipple {
+  id: number;
+  x: number;
+  y: number;
+}
+
+interface CanvasRipple {
+  x: number;
+  y: number;
+  r: number;
+  maxR: number;
+  alpha: number;
+  color: string;
+}
+
+interface TouchSpark {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+  size: number;
+  color: string;
+}
+
 const BACKDROP_URL = '/src/assets/images/matha_gorom_title_backdrop_1795878804746.jpg';
 
-const MASCOT_QUIPS = [
-  'খেলবি নাকি?',
-  'মাথা ঠান্ডা রাখ!',
-  'ফাঁদ কিন্তু রেডি! 😈',
-  'সাহস থাকলে ঢোক!',
-  'এইবার হারবি তো?',
-];
+function LiquidButton({
+  onClick,
+  onPointerEnter,
+  className,
+  rippleColor = 'rgba(255, 255, 255, 0.35)',
+  ariaLabel,
+  title,
+  children,
+}: {
+  onClick: () => void;
+  onPointerEnter?: () => void;
+  className: string;
+  rippleColor?: string;
+  ariaLabel?: string;
+  title?: string;
+  children: ReactNode;
+}) {
+  const [ripples, setRipples] = useState<ButtonRipple[]>([]);
+  const nextIdRef = useRef(0);
+
+  const handlePointerDown = (e: PointerEvent<HTMLButtonElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const id = nextIdRef.current++;
+    setRipples((prev) => [...prev.slice(-2), { id, x, y }]);
+    window.setTimeout(() => {
+      setRipples((prev) => prev.filter((r) => r.id !== id));
+    }, 540);
+  };
+
+  return (
+    <button
+      type="button"
+      onPointerDown={handlePointerDown}
+      onPointerEnter={onPointerEnter}
+      onClick={() => {
+        soundEngine.unlock();
+        soundEngine.playUiClick();
+        onClick();
+      }}
+      aria-label={ariaLabel}
+      title={title}
+      className={`relative overflow-hidden liquid-btn cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#ff2e4c] ${className}`}
+    >
+      {ripples.map((r) => (
+        <span
+          key={r.id}
+          aria-hidden="true"
+          style={{
+            left: `${r.x}px`,
+            top: `${r.y}px`,
+            width: '120px',
+            height: '120px',
+            background: `radial-gradient(circle, ${rippleColor} 0%, transparent 70%)`,
+          }}
+          className="pointer-events-none absolute rounded-full animate-button-ripple"
+        />
+      ))}
+      <span className="relative z-10 flex items-center justify-between w-full gap-2">
+        {children}
+      </span>
+    </button>
+  );
+}
 
 export function TitleScreen({
   playerName,
   sfxEnabled,
   musicEnabled,
+  voiceEnabled,
+  voiceLanguage,
+  voiceVolume,
+  returningFromGame = false,
   onStart,
   onOpenLevelSelect,
   onOpenRecords,
@@ -50,11 +148,128 @@ export function TitleScreen({
 }: TitleScreenProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const [mascotQuip, setMascotQuip] = useState<string | null>(null);
+  const [logoSyncPulse, setLogoSyncPulse] = useState(0);
+  const [transitioning, setTransitioning] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const pointerRef = useRef({ x: 0.65, y: 0.5, targetX: 0.65, targetY: 0.5 });
-  const reactRef = useRef({ active: false, timer: 0, mode: 'troll_react' as CharacterAnimState });
+  const pointerRef = useRef({ x: 0.68, y: 0.5, targetX: 0.68, targetY: 0.5 });
+  const mascotBoundsRef = useRef({ x: 0, y: 0, r: 90 });
+  const earBoundsRef = useRef({ leftX: 0, rightX: 0, y: 0, r: 34 });
+  const lastEarTapAtRef = useRef(0);
+  const recognitionRef = useRef<{ abort: () => void } | null>(null);
+  const micTimerRef = useRef<number | null>(null);
+  const ripplesRef = useRef<CanvasRipple[]>([]);
+  const sparksRef = useRef<TouchSpark[]>([]);
   const quipTimeoutRef = useRef<number | null>(null);
+  const navTimeoutRef = useRef<number | null>(null);
+  const greetTimeoutRef = useRef<number | null>(null);
+
+  const showMascotQuip = useCallback((text: string, durationMs = 2600) => {
+    setMascotQuip(text);
+    if (quipTimeoutRef.current) window.clearTimeout(quipTimeoutRef.current);
+    quipTimeoutRef.current = window.setTimeout(() => setMascotQuip(null), durationMs);
+  }, []);
+
+  // Sync voice config immediately on prop changes
+  useEffect(() => {
+    homeVoiceEngine.setConfig({
+      enabled: voiceEnabled,
+      language: voiceLanguage,
+      volume: voiceVolume,
+    });
+  }, [voiceEnabled, voiceLanguage, voiceVolume]);
+
+  // Strict Home Screen Character Brain + Bilingual Voice Lifecycle
+  useEffect(() => {
+    homeCharacterBrain.start();
+    homeVoiceEngine.activate();
+    homeVoiceEngine.setConfig({
+      enabled: voiceEnabled,
+      language: voiceLanguage,
+      volume: voiceVolume,
+    });
+
+    const unsubVoice = homeVoiceEngine.subscribe((res) => {
+      showMascotQuip(res.text, 2900);
+      homeCharacterBrain.syncVoiceCue(res.line.emotion, res.line.poseHint);
+    });
+
+    greetTimeoutRef.current = window.setTimeout(() => {
+      if (homeVoiceEngine.isHomeActive()) {
+        homeVoiceEngine.triggerGreeting();
+      }
+    }, returningFromGame ? 380 : 680);
+
+    return () => {
+      if (greetTimeoutRef.current) {
+        window.clearTimeout(greetTimeoutRef.current);
+        greetTimeoutRef.current = null;
+      }
+      if (micTimerRef.current) {
+        window.clearTimeout(micTimerRef.current);
+        micTimerRef.current = null;
+      }
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          // ignore
+        }
+        recognitionRef.current = null;
+      }
+      unsubVoice();
+      homeVoiceEngine.deactivate();
+      homeCharacterBrain.stop();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Start menu soundtrack & resume cleanly on first user interaction if browser suspended WebAudio
+  useEffect(() => {
+    if (musicEnabled) {
+      soundEngine.playMenuMusic();
+    }
+    const unlockOnGesture = (ev: Event) => {
+      soundEngine.unlock();
+      if (musicEnabled) {
+        soundEngine.playMenuMusic();
+      }
+      const tgt = ev.target as HTMLElement | null;
+      if (tgt && tgt.closest('[data-start-game="true"]')) return;
+      homeVoiceEngine.onFirstGestureUnlock();
+    };
+    window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
+    window.addEventListener('keydown', unlockOnGesture, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlockOnGesture);
+      window.removeEventListener('keydown', unlockOnGesture);
+    };
+  }, [musicEnabled]);
+
+  const navigateWithTransition = useCallback((cb: () => void) => {
+    if (micTimerRef.current) {
+      window.clearTimeout(micTimerRef.current);
+      micTimerRef.current = null;
+    }
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.abort();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+    homeVoiceEngine.deactivate();
+    homeCharacterBrain.stop();
+    if (navTimeoutRef.current) {
+      window.clearTimeout(navTimeoutRef.current);
+    }
+    setTransitioning(true);
+    navTimeoutRef.current = window.setTimeout(() => {
+      setTransitioning(false);
+      cb();
+    }, 150);
+  }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -62,32 +277,42 @@ export function TitleScreen({
       if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'A') return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
-        onStart();
+        soundEngine.unlock();
+        soundEngine.playUiClick();
+        navigateWithTransition(onStart);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('keydown', onKey);
-      if (quipTimeoutRef.current) {
-        window.clearTimeout(quipTimeoutRef.current);
-      }
+      if (quipTimeoutRef.current) window.clearTimeout(quipTimeoutRef.current);
+      if (navTimeoutRef.current) window.clearTimeout(navTimeoutRef.current);
     };
-  }, [onStart]);
+  }, [onStart, navigateWithTransition]);
 
-  // Interactive 2.5D Mascot Stage Loop
+  // Interactive 2.5D Atmospheric Stage & Mascot Canvas Loop
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const embers = Array.from({ length: 28 }, () => ({
+    const embers = Array.from({ length: 32 }, (_, idx) => ({
       x: Math.random(),
       y: Math.random(),
-      r: 1.2 + Math.random() * 2.2,
-      s: 0.025 + Math.random() * 0.05,
-      a: 0.25 + Math.random() * 0.45,
-      col: Math.random() > 0.5 ? '#ff2e4c' : Math.random() > 0.4 ? '#a855f7' : '#22ff88',
+      r: 1.1 + Math.random() * 2.1,
+      s: 0.02 + Math.random() * 0.045,
+      drift: (Math.random() - 0.5) * 0.015,
+      a: 0.22 + Math.random() * 0.48,
+      col: idx % 3 === 0 ? '#ff2e4c' : idx % 3 === 1 ? '#a855f7' : '#22ff88',
+    }));
+
+    const orbitParticles = Array.from({ length: 8 }, (_, idx) => ({
+      angle: (idx * Math.PI * 2) / 8,
+      radiusX: 44 + (idx % 3) * 14,
+      radiusY: 16 + (idx % 2) * 8,
+      speed: 0.75 + (idx % 3) * 0.22,
+      col: idx % 2 === 0 ? '#a855f7' : '#22ff88',
     }));
 
     const scarf = Array.from({ length: 6 }, (_, i) => ({ x: -i * 6, y: 0 }));
@@ -101,52 +326,89 @@ export function TitleScreen({
       last = now;
       elapsed += dt;
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
       const cw = canvas.clientWidth || window.innerWidth;
       const ch = canvas.clientHeight || window.innerHeight;
-      if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
-        canvas.width = Math.round(cw * dpr);
-        canvas.height = Math.round(ch * dpr);
+      const targetW = Math.round(cw * dpr);
+      const targetH = Math.round(ch * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
       }
 
-      // Smooth pointer parallax
-      pointerRef.current.x += (pointerRef.current.targetX - pointerRef.current.x) * Math.min(1, dt * 5);
-      pointerRef.current.y += (pointerRef.current.targetY - pointerRef.current.y) * Math.min(1, dt * 5);
+      // Smooth pointer parallax interpolation
+      pointerRef.current.x += (pointerRef.current.targetX - pointerRef.current.x) * Math.min(1, dt * 4.8);
+      pointerRef.current.y += (pointerRef.current.targetY - pointerRef.current.y) * Math.min(1, dt * 4.8);
 
-      if (reactRef.current.active) {
-        reactRef.current.timer += dt;
-        if (reactRef.current.timer > 0.85) {
-          reactRef.current.active = false;
-          reactRef.current.timer = 0;
-        }
+      // Tick isolated Home Screen Character Brain + Bilingual Speech Lip-Sync
+      const brainCmd = homeCharacterBrain.tick(dt, elapsed);
+      const speechState = homeVoiceEngine.tickSpeech(dt);
+      if (brainCmd.quip) {
+        showMascotQuip(brainCmd.quip, 2500);
       }
+      const boost = Math.max(brainCmd.energyPulse, speechState.isSpeaking ? 0.35 + speechState.mouthOpen * 0.35 : 0);
 
       ctx.save();
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, cw, ch);
 
-      const px = (pointerRef.current.x - 0.5) * 28;
-      const py = (pointerRef.current.y - 0.5) * 16;
+      const px = (pointerRef.current.x - 0.5) * 26;
+      const py = (pointerRef.current.y - 0.5) * 14;
 
-      // Pedestal placement: right side on desktop, bottom-right/upper-right subtle on mobile
-      const isWide = cw >= 768;
-      const stageX = (isWide ? cw * 0.72 : cw * 0.76) - px * 0.55;
-      const stageY = (isWide ? ch * 0.71 : ch * 0.34) - py * 0.35;
-      const charScale = isWide ? Math.min(4.1, Math.max(3.1, cw / 360)) : 2.55;
+      // Responsive landscape pedestal placement (keeps full character visible across 16:9, 18:9, 20:9)
+      const isCompactLandscape = ch < 470;
+      const isWideDesktop = cw >= 960 && ch >= 520;
+      const stageX = (isCompactLandscape ? cw * 0.77 : cw * 0.74) - px * 0.55;
+      const stageY = (isCompactLandscape ? ch * 0.76 : ch * 0.72) - py * 0.35;
+      const charScale = isWideDesktop
+        ? Math.min(4.2, Math.max(3.2, cw / 340))
+        : isCompactLandscape
+          ? Math.max(2.15, Math.min(2.85, ch / 145))
+          : Math.max(2.6, Math.min(3.4, ch / 170));
 
-      // Volumetric Spotlight Cone behind Mascot
+      mascotBoundsRef.current = {
+        x: stageX,
+        y: stageY - 16 * charScale,
+        r: Math.max(70, 26 * charScale),
+      };
+      earBoundsRef.current = {
+        leftX: stageX - 10.5 * charScale,
+        rightX: stageX + 10.5 * charScale,
+        y: stageY - 25.5 * charScale,
+        r: Math.max(28, 12 * charScale),
+      };
+
+      // Subtle drifting dark atmospheric mist behind pedestal
+      const fogShift = Math.sin(elapsed * 0.35) * 35;
+      const mistGrad = ctx.createRadialGradient(
+        stageX + fogShift,
+        stageY - 40,
+        20,
+        stageX + fogShift,
+        stageY - 40,
+        cw * 0.42
+      );
+      mistGrad.addColorStop(0, 'rgba(139, 92, 246, 0.14)');
+      mistGrad.addColorStop(0.5, 'rgba(255, 46, 76, 0.06)');
+      mistGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = mistGrad;
+      ctx.fillRect(0, 0, cw, ch);
+
+      // Multi-layered Volumetric Spotlight Cone
       ctx.save();
       ctx.globalCompositeOperation = 'lighter';
-      const beamGrad = ctx.createLinearGradient(stageX, stageY - 340, stageX, stageY + 20);
-      beamGrad.addColorStop(0, 'rgba(157, 78, 221, 0)');
-      beamGrad.addColorStop(0.45, 'rgba(157, 78, 221, 0.14)');
-      beamGrad.addColorStop(1, 'rgba(255, 46, 76, 0.22)');
+      const beamTopY = Math.max(0, stageY - 110 * charScale);
+      const beamGrad = ctx.createLinearGradient(stageX, beamTopY, stageX, stageY + 22);
+      beamGrad.addColorStop(0, 'rgba(168, 85, 247, 0)');
+      beamGrad.addColorStop(0.45, `rgba(168, 85, 247, ${0.14 + boost * 0.14})`);
+      beamGrad.addColorStop(0.85, `rgba(255, 46, 76, ${0.2 + boost * 0.2})`);
+      beamGrad.addColorStop(1, 'rgba(255, 46, 76, 0)');
       ctx.fillStyle = beamGrad;
       ctx.beginPath();
-      ctx.moveTo(stageX - 42, stageY - 340);
-      ctx.lineTo(stageX + 42, stageY - 340);
-      ctx.lineTo(stageX + 125, stageY + 18);
-      ctx.lineTo(stageX - 125, stageY + 18);
+      ctx.moveTo(stageX - 14 * charScale, beamTopY);
+      ctx.lineTo(stageX + 14 * charScale, beamTopY);
+      ctx.lineTo(stageX + 44 * charScale, stageY + 22);
+      ctx.lineTo(stageX - 44 * charScale, stageY + 22);
       ctx.closePath();
       ctx.fill();
       ctx.restore();
@@ -154,85 +416,131 @@ export function TitleScreen({
       // Atmospheric floating embers
       for (const e of embers) {
         e.y -= e.s * dt;
+        e.x += e.drift * dt;
         if (e.y < -0.05) {
           e.y = 1.05;
           e.x = Math.random();
         }
+        if (e.x < -0.02) e.x = 1.02;
+        if (e.x > 1.02) e.x = -0.02;
         ctx.fillStyle = e.col;
         ctx.globalAlpha = e.a;
         ctx.beginPath();
-        ctx.arc(e.x * cw - px * 0.8, e.y * ch - py * 0.6, e.r, 0, Math.PI * 2);
+        ctx.arc(e.x * cw - px * 0.75, e.y * ch - py * 0.55, e.r, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.globalAlpha = 1;
 
-      // 2.5D Bevelled Obsidian Pedestal
-      const pw = isWide ? 185 : 120;
-      const ph = 38;
+      // 2.5D Bevelled Metallic-Obsidian Pedestal
+      const pw = Math.round(52 * charScale);
+      const ph = Math.round(11 * charScale);
       const pedX = stageX - pw / 2;
       const pedY = stageY;
 
-      // Pedestal floor glow reflection
-      const refl = ctx.createRadialGradient(stageX, pedY + 8, 6, stageX, pedY + 8, pw * 0.85);
-      refl.addColorStop(0, 'rgba(255, 46, 76, 0.32)');
-      refl.addColorStop(0.6, 'rgba(168, 85, 247, 0.12)');
+      // Pedestal floor reflection glow
+      const refl = ctx.createRadialGradient(stageX, pedY + 8, 6, stageX, pedY + 8, pw * 0.96);
+      refl.addColorStop(0, `rgba(255, 46, 76, ${0.36 + boost * 0.34})`);
+      refl.addColorStop(0.55, `rgba(168, 85, 247, ${0.15 + boost * 0.18})`);
       refl.addColorStop(1, 'rgba(0, 0, 0, 0)');
       ctx.fillStyle = refl;
       ctx.beginPath();
-      ctx.ellipse(stageX, pedY + 12, pw * 0.85, 28, 0, 0, Math.PI * 2);
+      ctx.ellipse(stageX, pedY + 12, pw * 0.95, ph * 0.85, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Top face
-      ctx.fillStyle = '#242138';
+      // Top chamfered deck
+      const topGrad = ctx.createLinearGradient(pedX, pedY - 11, pedX + pw, pedY);
+      topGrad.addColorStop(0, '#1e1b30');
+      topGrad.addColorStop(0.5, '#332d4f');
+      topGrad.addColorStop(1, '#191728');
+      ctx.fillStyle = topGrad;
       ctx.beginPath();
-      ctx.moveTo(pedX + 14, pedY - 12);
-      ctx.lineTo(pedX + pw - 14, pedY - 12);
+      ctx.moveTo(pedX + 16, pedY - 11);
+      ctx.lineTo(pedX + pw - 16, pedY - 11);
       ctx.lineTo(pedX + pw, pedY);
       ctx.lineTo(pedX, pedY);
       ctx.closePath();
       ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.2)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
 
-      // Front face
+      // Front armor face
       const pGrad = ctx.createLinearGradient(0, pedY, 0, pedY + ph);
-      pGrad.addColorStop(0, '#141322');
-      pGrad.addColorStop(1, '#07070c');
+      pGrad.addColorStop(0, '#191629');
+      pGrad.addColorStop(1, '#06060b');
       ctx.fillStyle = pGrad;
       ctx.fillRect(pedX, pedY, pw, ph);
 
-      // Glowing Pedestal Trim
-      ctx.fillStyle = '#ff2e4c';
-      ctx.fillRect(pedX, pedY, pw, 2.5);
-      ctx.fillStyle = '#22ff88';
-      ctx.fillRect(stageX - 24, pedY + 10, 48, 2);
+      // Metallic bevel lip + Pedestal Rune Circuitry
+      ctx.fillStyle = boost > 0.15 ? '#22ff88' : '#ff2e4c';
+      ctx.fillRect(pedX, pedY, pw, 2.6);
+      ctx.fillStyle = 'rgba(255,255,255,0.45)';
+      ctx.fillRect(pedX + 4, pedY + 2.6, pw - 8, 0.8);
+
+      // Center energy core & flanking vents on pedestal face
+      ctx.fillStyle = boost > 0.1 ? '#ff4d6d' : '#22ff88';
+      ctx.fillRect(stageX - pw * 0.13, pedY + ph * 0.34, pw * 0.26, 2.2);
+      ctx.fillStyle = 'rgba(168, 85, 247, 0.55)';
+      ctx.fillRect(pedX + pw * 0.12, pedY + ph * 0.38, pw * 0.12, 1.5);
+      ctx.fillRect(pedX + pw * 0.76, pedY + ph * 0.38, pw * 0.12, 1.5);
 
       // Ground contact shadow beneath mascot
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.74)';
       ctx.beginPath();
-      ctx.ellipse(stageX, pedY - 5, 26, 7, 0, 0, Math.PI * 2);
+      ctx.ellipse(stageX, pedY - 4.5, 9 * charScale, 2.3 * charScale, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Update Scarf physics relative to mascot shoulder
-      const mascotFeetY = pedY - 6;
+      // Orbital aura particles around character
+      const mascotMidY = pedY - 15 * charScale;
+      for (const op of orbitParticles) {
+        op.angle += op.speed * (1 + boost * 1.4) * dt;
+        const ox = stageX + Math.cos(op.angle) * (op.radiusX * (charScale / 3.2));
+        const oy = mascotMidY + Math.sin(op.angle) * (op.radiusY * (charScale / 3.2));
+        const depthAlpha = 0.28 + (Math.sin(op.angle) + 1) * 0.28 + boost * 0.2;
+        ctx.fillStyle = op.col;
+        ctx.globalAlpha = Math.min(1, depthAlpha);
+        ctx.beginPath();
+        ctx.arc(ox, oy, 1.8 + boost * 0.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+
+      // Update Scarf physics & Mascot expression driven strictly by Home Character Brain + Voice Lip-Sync
+      const mascotFeetY = pedY - 5;
       const facing: 1 | -1 = pointerRef.current.x * cw < stageX ? -1 : 1;
-      const headTilt = Math.max(-0.15, Math.min(0.15, (pointerRef.current.y - 0.45) * 0.35));
+      const speechHeadNod = speechState.isSpeaking
+        ? Math.sin(elapsed * 11.5) * (0.045 * speechState.mouthOpen)
+        : 0;
+      const headTilt =
+        Math.max(-0.16, Math.min(0.16, (pointerRef.current.y - 0.45) * 0.35)) +
+        brainCmd.headTiltOffset +
+        speechHeadNod;
+      const lookX =
+        ((pointerRef.current.x * cw - stageX) / Math.max(120, cw * 0.45)) * 1.1 +
+        brainCmd.lookOffsetX;
+      const lookY =
+        ((pointerRef.current.y * ch - mascotMidY) / Math.max(120, ch * 0.45)) * 0.7 +
+        brainCmd.lookOffsetY;
+
+      const reactPopScale = brainCmd.popScale;
 
       ctx.save();
       ctx.translate(stageX, mascotFeetY);
-      ctx.scale(charScale, charScale);
+      ctx.scale(charScale * reactPopScale, charScale * (2 - reactPopScale));
 
-      // Local-space flowing scarf
       scarf[0].x = -facing * 4;
       scarf[0].y = -21;
       for (let i = 1; i < scarf.length; i++) {
         const prev = scarf[i - 1];
         const curr = scarf[i];
-        const tx = prev.x - facing * 4.5 + Math.sin(elapsed * 3.4 + i * 0.7) * 1.1;
-        const ty = prev.y + 1.1 + Math.cos(elapsed * 2.8 + i) * 0.8;
+        const waveFreq = 3.4 + boost * 3.5;
+        const tx = prev.x - facing * 4.5 + Math.sin(elapsed * waveFreq + i * 0.7) * (1.15 + boost * 0.9);
+        const ty = prev.y + 1.1 + Math.cos(elapsed * 2.8 + i) * 0.85;
         curr.x += (tx - curr.x) * Math.min(1, dt * 12);
         curr.y += (ty - curr.y) * Math.min(1, dt * 12);
       }
 
-      const anim: CharacterAnimState = reactRef.current.active ? reactRef.current.mode : 'idle';
+      const anim: CharacterAnimState = brainCmd.animState;
       drawMascotCharacter(ctx, {
         x: 0,
         y: 0,
@@ -243,17 +551,63 @@ export function TitleScreen({
         scaleX: 1,
         scaleY: 1,
         gravityScale: 1,
-        leanAngle: Math.sin(elapsed * 1.8) * 0.025,
+        leanAngle: Math.sin(elapsed * 1.6) * 0.025,
         controlsReversed: false,
         allowBloom: true,
         scarfPoints: scarf,
-        reactTimer: reactRef.current.timer,
+        reactTimer: brainCmd.reactTimer,
         headTilt,
+        lookX,
+        lookY,
+        eyeMood: speechState.emotion ?? brainCmd.eyeMood,
+        idlePersonality: brainCmd.idlePersonality,
+        personalityBlend: brainCmd.personalityBlend,
+        energyPulse: boost,
+        mouthOpen: speechState.mouthOpen,
       });
-
-      ctx.restore();
       ctx.restore();
 
+      // Render interactive touch ripples on background / character
+      for (let i = ripplesRef.current.length - 1; i >= 0; i--) {
+        const rp = ripplesRef.current[i];
+        rp.r += 210 * dt;
+        rp.alpha -= 1.45 * dt;
+        if (rp.alpha <= 0 || rp.r >= rp.maxR) {
+          ripplesRef.current.splice(i, 1);
+          continue;
+        }
+        ctx.save();
+        ctx.strokeStyle = rp.color;
+        ctx.globalAlpha = rp.alpha;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(rp.x, rp.y, rp.r, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Render lightweight touch reaction sparks
+      for (let i = sparksRef.current.length - 1; i >= 0; i--) {
+        const sp = sparksRef.current[i];
+        sp.life += dt;
+        if (sp.life >= sp.maxLife) {
+          sparksRef.current.splice(i, 1);
+          continue;
+        }
+        sp.x += sp.vx * dt;
+        sp.y += sp.vy * dt;
+        sp.vy += 90 * dt;
+        const alpha = 1 - sp.life / sp.maxLife;
+        ctx.save();
+        ctx.fillStyle = sp.color;
+        ctx.globalAlpha = alpha;
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, sp.size, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      ctx.restore();
       rafId = requestAnimationFrame(render);
     };
 
@@ -261,38 +615,229 @@ export function TitleScreen({
     return () => cancelAnimationFrame(rafId);
   }, []);
 
-  const triggerMascotReaction = () => {
+  const spawnTouchBurst = (x: number, y: number, isMascotHit: boolean) => {
+    const count = isMascotHit ? 14 : 7;
+    const colors = isMascotHit
+      ? ['#22ff88', '#ff2e4c', '#a855f7']
+      : ['#a855f7', '#ff2e4c'];
+
+    ripplesRef.current.push({
+      x,
+      y,
+      r: isMascotHit ? 16 : 8,
+      maxR: isMascotHit ? 118 : 74,
+      alpha: isMascotHit ? 0.72 : 0.45,
+      color: isMascotHit ? '#22ff88' : '#a855f7',
+    });
+    if (ripplesRef.current.length > 8) ripplesRef.current.shift();
+
+    for (let i = 0; i < count; i++) {
+      const ang = (Math.PI * 2 * i) / count + Math.random() * 0.4;
+      const spd = (isMascotHit ? 75 : 42) + Math.random() * 65;
+      sparksRef.current.push({
+        x,
+        y,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 24,
+        life: 0,
+        maxLife: 0.45 + Math.random() * 0.25,
+        size: isMascotHit ? 2.6 : 1.9,
+        color: colors[i % colors.length],
+      });
+    }
+    if (sparksRef.current.length > 48) {
+      sparksRef.current.splice(0, sparksRef.current.length - 48);
+    }
+  };
+
+  const triggerMascotReaction = useCallback(
+    (hitX?: number, hitY?: number, normX = 0.74, normY = 0.56, syncLogo = true) => {
+      soundEngine.unlock();
+      soundEngine.playMascotTap();
+      const quip = homeCharacterBrain.onTouch(normX, normY, true);
+      const bx = hitX ?? mascotBoundsRef.current.x;
+      const by = hitY ?? mascotBoundsRef.current.y;
+      spawnTouchBurst(bx, by, true);
+
+      if (syncLogo) {
+        setLogoSyncPulse((k) => k + 1);
+      }
+
+      if (quip) {
+        showMascotQuip(quip, 2100);
+      }
+    },
+    [showMascotQuip]
+  );
+
+  const triggerLogoSyncOnMascot = useCallback(
+    (isTap: boolean) => {
+      const quip = homeCharacterBrain.onLogoEvent(isTap);
+      const bx = mascotBoundsRef.current.x;
+      const by = mascotBoundsRef.current.y;
+      if (bx > 0 && by > 0) {
+        spawnTouchBurst(bx, by, true);
+      }
+      if (quip) {
+        showMascotQuip(quip, 1950);
+      }
+    },
+    [showMascotQuip]
+  );
+
+  const activateEarMicrophone = useCallback(
+    (hitX: number, hitY: number) => {
+      soundEngine.unlock();
+      soundEngine.playMascotTap();
+      spawnTouchBurst(hitX, hitY, true);
+      setLogoSyncPulse((k) => k + 1);
+
+      const promptQuip = homeCharacterBrain.onEarDoubleTap();
+      showMascotQuip(promptQuip, 3200);
+
+      if (micTimerRef.current) {
+        window.clearTimeout(micTimerRef.current);
+        micTimerRef.current = null;
+      }
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.abort();
+        } catch {
+          // ignore
+        }
+        recognitionRef.current = null;
+      }
+
+      const w = window as unknown as {
+        SpeechRecognition?: new () => {
+          lang: string;
+          interimResults: boolean;
+          maxAlternatives: number;
+          onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+          onerror: (() => void) | null;
+          onend: (() => void) | null;
+          start: () => void;
+          abort: () => void;
+        };
+        webkitSpeechRecognition?: new () => {
+          lang: string;
+          interimResults: boolean;
+          maxAlternatives: number;
+          onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+          onerror: (() => void) | null;
+          onend: (() => void) | null;
+          start: () => void;
+          abort: () => void;
+        };
+      };
+
+      const RecCtor = w.SpeechRecognition || w.webkitSpeechRecognition;
+      if (!RecCtor) return;
+
+      micTimerRef.current = window.setTimeout(() => {
+        if (!homeVoiceEngine.isHomeActive()) return;
+        try {
+          const rec = new RecCtor();
+          rec.lang =
+            homeVoiceEngine.resolveEffectiveLanguage(voiceLanguage) === 'bn' ? 'bn-BD' : 'en-US';
+          rec.interimResults = false;
+          rec.maxAlternatives = 3;
+          let handled = false;
+
+          rec.onresult = (ev) => {
+            handled = true;
+            const transcript = ev.results?.[0]?.[0]?.transcript || '';
+            const reply = homeCharacterBrain.generateConversationalReply(transcript, playerName);
+            showMascotQuip(reply.displayText, 3600);
+            homeVoiceEngine.speakConversationalReply({
+              mappedLineId: reply.mappedLineId,
+              displayText: reply.displayText,
+              lang: reply.lang,
+            });
+          };
+
+          rec.onerror = () => {
+            if (!handled && homeVoiceEngine.isHomeActive()) {
+              const fallback = homeCharacterBrain.generateConversationalReply('', playerName);
+              showMascotQuip(fallback.displayText, 2800);
+            }
+          };
+
+          rec.onend = () => {
+            if (recognitionRef.current === rec) {
+              recognitionRef.current = null;
+            }
+          };
+
+          recognitionRef.current = rec;
+          rec.start();
+        } catch {
+          // Gracefully ignore if browser mic permission is unavailable
+        }
+      }, 950);
+    },
+    [playerName, showMascotQuip, voiceLanguage]
+  );
+
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     soundEngine.unlock();
-    soundEngine.playJump();
-    reactRef.current = {
-      active: true,
-      timer: 0,
-      mode: Math.random() > 0.35 ? 'troll_react' : 'victory',
-    };
-    const nextQuip = MASCOT_QUIPS[Math.floor(Math.random() * MASCOT_QUIPS.length)];
-    setMascotQuip(nextQuip);
-    if (quipTimeoutRef.current) window.clearTimeout(quipTimeoutRef.current);
-    quipTimeoutRef.current = window.setTimeout(() => setMascotQuip(null), 2100);
+    const cw = Math.max(1, window.innerWidth);
+    const ch = Math.max(1, window.innerHeight);
+    const nx = e.clientX / cw;
+    const ny = e.clientY / ch;
+    pointerRef.current.targetX = nx;
+    pointerRef.current.targetY = ny;
+
+    const target = e.target as HTMLElement;
+    if (target.closest('button') !== null) return;
+
+    const ear = earBoundsRef.current;
+    const earDist = Math.min(
+      Math.hypot(e.clientX - ear.leftX, e.clientY - ear.y),
+      Math.hypot(e.clientX - ear.rightX, e.clientY - ear.y)
+    );
+    const now = Date.now();
+    if (earDist <= ear.r) {
+      if (now - lastEarTapAtRef.current < 620) {
+        lastEarTapAtRef.current = 0;
+        activateEarMicrophone(e.clientX, e.clientY);
+        return;
+      }
+      lastEarTapAtRef.current = now;
+    } else {
+      lastEarTapAtRef.current = 0;
+    }
+
+    const bounds = mascotBoundsRef.current;
+    const dx = e.clientX - bounds.x;
+    const dy = e.clientY - bounds.y;
+    const dist = Math.hypot(dx, dy);
+
+    if (dist <= bounds.r) {
+      triggerMascotReaction(e.clientX, e.clientY, nx, ny, true);
+    } else {
+      homeCharacterBrain.onTouch(nx, ny, false);
+      spawnTouchBurst(e.clientX, e.clientY, false);
+    }
   };
 
   return (
     <div
       onPointerMove={(e) => {
-        pointerRef.current.targetX = e.clientX / Math.max(1, window.innerWidth);
-        pointerRef.current.targetY = e.clientY / Math.max(1, window.innerHeight);
+        const nx = e.clientX / Math.max(1, window.innerWidth);
+        const ny = e.clientY / Math.max(1, window.innerHeight);
+        pointerRef.current.targetX = nx;
+        pointerRef.current.targetY = ny;
+        homeCharacterBrain.onPointerMove(nx, ny);
       }}
-      onPointerDown={(e) => {
-        pointerRef.current.targetX = e.clientX / Math.max(1, window.innerWidth);
-        pointerRef.current.targetY = e.clientY / Math.max(1, window.innerHeight);
-        if ((e.target as HTMLElement).closest('button') === null) {
-          triggerMascotReaction();
-        }
-      }}
-      className="relative w-full h-full overflow-hidden bg-[#06060a] flex items-center"
+      onPointerDown={handleStagePointerDown}
+      className={`relative w-full h-full overflow-hidden bg-[#06060a] flex items-center transition-all duration-200 ${
+        returningFromGame ? 'animate-home-return' : ''
+      } ${transitioning ? 'opacity-80 scale-[0.985]' : 'opacity-100 scale-100'}`}
     >
       {/* Layer 1: Key-art backdrop with subtle camera pan */}
       <div
-        className="absolute inset-0 bg-[radial-gradient(ellipse_at_75%_40%,rgba(157,78,221,0.28),transparent_58%),radial-gradient(ellipse_at_25%_75%,rgba(255,46,76,0.22),transparent_52%)]"
+        className="absolute inset-0 bg-[radial-gradient(ellipse_at_76%_38%,rgba(139,92,246,0.28),transparent_56%),radial-gradient(ellipse_at_20%_78%,rgba(255,46,76,0.22),transparent_54%)]"
         aria-hidden="true"
       >
         {!imgFailed && (
@@ -301,252 +846,201 @@ export function TitleScreen({
             alt="মাথা গরম গেম ব্যাকড্রপ"
             referrerPolicy="no-referrer"
             onError={() => setImgFailed(true)}
-            className="w-full h-full object-cover animate-slow-pan opacity-65"
+            className="w-full h-full object-cover animate-slow-pan opacity-60"
           />
         )}
       </div>
 
-      {/* Layer 2: Dynamic Ambient Glow Orbs */}
+      {/* Layer 2: Lightweight Atmospheric Fog & Ambient Glow Orbs */}
       <div
-        className="pointer-events-none absolute -top-24 right-1/4 w-[460px] h-[460px] rounded-full bg-[#9d4edd]/20 blur-[110px] animate-ambient-drift"
-        aria-hidden="true"
-      />
-      <div
-        className="pointer-events-none absolute -bottom-28 left-1/4 w-[420px] h-[420px] rounded-full bg-[#ff2e4c]/18 blur-[120px] animate-ambient-drift"
-        aria-hidden="true"
-      />
-
-      {/* Layer 3: Contrast Scrim */}
-      <div
-        className="absolute inset-0 bg-gradient-to-r from-[#06060a]/95 via-[#06060a]/72 to-[#06060a]/30"
-        aria-hidden="true"
-      />
-      <div
-        className="absolute inset-0 bg-gradient-to-t from-[#06060a] via-transparent to-[#06060a]/55"
+        className="pointer-events-none absolute inset-0 animate-fog-drift opacity-75"
+        style={{
+          background:
+            'radial-gradient(circle at 72% 35%, rgba(168,85,247,0.20) 0%, transparent 44%), radial-gradient(circle at 24% 72%, rgba(255,46,76,0.16) 0%, transparent 42%), radial-gradient(circle at 52% 95%, rgba(34,255,136,0.06) 0%, transparent 38%)',
+        }}
         aria-hidden="true"
       />
 
-      {/* Layer 4: Live 2.5D Mascot Stage Canvas */}
+      {/* Layer 3: Contrast Scrim & Vignette */}
+      <div
+        className="pointer-events-none absolute inset-0 bg-gradient-to-r from-[#050509]/95 via-[#06060a]/72 to-[#06060a]/25"
+        aria-hidden="true"
+      />
+      <div
+        className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#050509]/95 via-transparent to-[#050509]/60"
+        aria-hidden="true"
+      />
+
+      {/* Layer 4: Live 2.5D Mascot, Fog, Spotlight & Touch Particle Canvas */}
       <canvas
         ref={canvasRef}
         className="pointer-events-none absolute inset-0 w-full h-full z-10"
       />
 
-      {/* Mascot Interactive Thought Bubble */}
+      {/* Mascot Interactive Thought Bubble (responsive across mobile landscape & desktop) */}
       {mascotQuip && (
-        <div className="pointer-events-none hidden md:flex absolute right-[18%] top-[24%] z-20 px-4 py-2 rounded-xl glass-panel border border-[#22ff88]/45 text-sm font-bold text-[#22ff88] animate-liquid-enter">
+        <div
+          key={mascotQuip}
+          className="pointer-events-none absolute right-[8%] sm:right-[14%] md:right-[17%] top-[19%] sm:top-[22%] z-20 px-3 sm:px-4 py-1.5 sm:py-2 rounded-xl glass-panel border border-[#22ff88]/50 text-xs sm:text-sm font-bold text-[#22ff88] shadow-lg animate-liquid-enter"
+        >
           {mascotQuip}
         </div>
       )}
 
-      {/* Top-right Install, Sound & Music Toggles */}
+      {/* Top-right Audio Controls ONLY (সাউন্ড & মিউজিক — APK option removed) */}
       <div
         style={{
-          top: 'max(14px, env(safe-area-inset-top))',
-          right: 'max(16px, env(safe-area-inset-right))',
+          top: 'max(10px, env(safe-area-inset-top))',
+          right: 'max(14px, env(safe-area-inset-right))',
         }}
         className="absolute z-30 flex items-center gap-2"
       >
-        <PWAInstallButton />
-
-        <button
-          type="button"
-          onClick={onToggleSfx}
-          aria-label={sfxEnabled ? 'সাউন্ড বন্ধ কর' : 'সাউন্ড চালু কর'}
+        <LiquidButton
+          onClick={() => {
+            onToggleSfx();
+            homeVoiceEngine.reactToButtonTouch('audio_toggle');
+          }}
+          ariaLabel={sfxEnabled ? 'সাউন্ড বন্ধ কর' : 'সাউন্ড চালু কর'}
           title={sfxEnabled ? 'সাউন্ড চালু' : 'সাউন্ড বন্ধ'}
-          className="h-10 sm:h-11 px-3 sm:px-3.5 flex items-center gap-2 rounded-xl glass-panel border border-white/15 text-xs font-semibold text-zinc-200 hover:text-white hover:border-[#ff2e4c]/60 active:scale-95 transition-all cursor-pointer whitespace-nowrap"
+          rippleColor="rgba(34, 255, 136, 0.38)"
+          className={`h-10 sm:h-11 px-3 sm:px-3.5 rounded-xl glass-panel border text-xs font-semibold whitespace-nowrap ${
+            sfxEnabled
+              ? 'border-[#22ff88]/45 text-zinc-100 hover:border-[#22ff88]/80'
+              : 'border-white/12 text-zinc-400 hover:text-zinc-200 hover:border-white/30'
+          }`}
         >
-          {sfxEnabled ? <Volume2 className="w-4 h-4 text-[#22ff88]" /> : <VolumeX className="w-4 h-4 text-zinc-500" />}
-          <span className="hidden sm:inline">{sfxEnabled ? 'সাউন্ড' : 'মিউট'}</span>
-        </button>
+          {sfxEnabled ? (
+            <Volume2 className="w-4 h-4 text-[#22ff88] shrink-0" />
+          ) : (
+            <VolumeX className="w-4 h-4 text-zinc-500 shrink-0" />
+          )}
+          <span className={!sfxEnabled ? 'line-through opacity-75' : ''}>সাউন্ড</span>
+        </LiquidButton>
 
-        <button
-          type="button"
-          onClick={onToggleMusic}
-          aria-label={musicEnabled ? 'মিউজিক বন্ধ কর' : 'মিউজিক চালু কর'}
+        <LiquidButton
+          onClick={() => {
+            onToggleMusic();
+            homeVoiceEngine.reactToButtonTouch('audio_toggle');
+          }}
+          ariaLabel={musicEnabled ? 'মিউজিক বন্ধ কর' : 'মিউজিক চালু কর'}
           title={musicEnabled ? 'মিউজিক চালু' : 'মিউজিক বন্ধ'}
-          className="h-10 sm:h-11 px-3 sm:px-3.5 flex items-center gap-2 rounded-xl glass-panel border border-white/15 text-xs font-semibold text-zinc-200 hover:text-white hover:border-[#a855f7]/60 active:scale-95 transition-all cursor-pointer whitespace-nowrap"
+          rippleColor="rgba(168, 85, 247, 0.42)"
+          className={`h-10 sm:h-11 px-3 sm:px-3.5 rounded-xl glass-panel border text-xs font-semibold whitespace-nowrap ${
+            musicEnabled
+              ? 'border-[#a855f7]/55 text-zinc-100 hover:border-[#a855f7]/85'
+              : 'border-white/12 text-zinc-400 hover:text-zinc-200 hover:border-white/30'
+          }`}
         >
-          <Music className={`w-4 h-4 ${musicEnabled ? 'text-[#a855f7]' : 'text-zinc-500'}`} />
-          <span className="hidden sm:inline">{musicEnabled ? 'মিউজিক' : 'বন্ধ'}</span>
-        </button>
+          <Music
+            className={`w-4 h-4 shrink-0 ${musicEnabled ? 'text-[#c084fc]' : 'text-zinc-500'}`}
+          />
+          <span className={!musicEnabled ? 'line-through opacity-75' : ''}>মিউজিক</span>
+        </LiquidButton>
       </div>
 
-      {/* Main Left Content Column: Logo, Subtitle & 5 Frosted-Glass Menu Buttons */}
+      {/* Main Left Content Zone: Animated Logo, Tagline & Liquid-Glass Menu Buttons */}
       <div
         style={{
-          paddingLeft: 'max(24px, env(safe-area-inset-left))',
+          paddingLeft: 'max(20px, env(safe-area-inset-left))',
+          paddingTop: 'max(10px, env(safe-area-inset-top))',
+          paddingBottom: 'max(10px, env(safe-area-inset-bottom))',
         }}
-        className="relative z-20 w-full max-w-xl max-h-full overflow-y-auto pr-6 sm:px-12 md:px-16 py-2 flex flex-col items-start gap-2.5 lg:gap-5 animate-liquid-enter"
+        className="relative z-20 w-[62%] sm:w-[56%] max-w-xl h-full flex flex-col justify-center pr-4 sm:px-10 md:px-14 gap-2 sm:gap-3 lg:gap-4"
       >
-        {/* Custom Animated 3D-Metallic Bengali Logo with Light Sweep */}
-        <div className="flex flex-col gap-0.5 lg:gap-1.5">
-          <svg
-            viewBox="0 0 540 144"
-            className="w-[215px] sm:w-[270px] lg:w-[465px] h-auto overflow-visible animate-logo-glitch"
-            role="img"
-            aria-label="মাথা গরম MATHA GOROM"
-          >
-            <defs>
-              <linearGradient id="mgMetal" x1="0%" y1="0%" x2="0%" y2="100%">
-                <stop offset="0%" stopColor="#ffffff" />
-                <stop offset="35%" stopColor="#e4e4e7" />
-                <stop offset="52%" stopColor="#ff4764" />
-                <stop offset="82%" stopColor="#ff2e4c" />
-                <stop offset="100%" stopColor="#7e22ce" />
-              </linearGradient>
+        {/* Legendary 3D Metallic Logo Reveal + Synchronized Mascot Events */}
+        <div className="flex flex-col gap-0.5 sm:gap-1">
+          <LegendaryLogo
+            externalPulseKey={logoSyncPulse}
+            skipIntro={returningFromGame}
+            onEnergyPulse={() => triggerLogoSyncOnMascot(false)}
+            onLogoInteract={() => triggerLogoSyncOnMascot(true)}
+          />
 
-              {/* Soft animated light sweep passing across the title */}
-              <linearGradient id="mgLightSweep" x1="-100%" y1="0%" x2="0%" y2="0%">
-                <stop offset="0%" stopColor="rgba(255,255,255,0)" />
-                <stop offset="45%" stopColor="rgba(255,255,255,0.08)" />
-                <stop offset="50%" stopColor="rgba(255,255,255,0.65)" />
-                <stop offset="55%" stopColor="rgba(255,255,255,0.08)" />
-                <stop offset="100%" stopColor="rgba(255,255,255,0)" />
-                <animate attributeName="x1" values="-100%;180%;-100%" dur="4.8s" repeatCount="indefinite" />
-                <animate attributeName="x2" values="0%;280%;0%" dur="4.8s" repeatCount="indefinite" />
-              </linearGradient>
-
-              <linearGradient id="mgEdge" x1="0%" y1="0%" x2="100%" y2="0%">
-                <stop offset="0%" stopColor="#ff2e4c" />
-                <stop offset="50%" stopColor="#e879f9" />
-                <stop offset="100%" stopColor="#22ff88" />
-              </linearGradient>
-
-              <filter id="mgMetallicGlow" x="-20%" y="-20%" width="140%" height="140%">
-                <feDropShadow dx="0" dy="3" stdDeviation="2" floodColor="#000000" floodOpacity="0.92" />
-                <feDropShadow dx="0" dy="0" stdDeviation="11" floodColor="#ff2e4c" floodOpacity="0.52" />
-              </filter>
-            </defs>
-
-            {/* Spike Crown */}
-            <path d="M8 28 L19 7 L30 28 L41 11 L52 28 L63 14 L74 28 Z" fill="url(#mgEdge)" />
-            <rect x="8" y="32" width="66" height="3" rx="1.5" fill="#22ff88" />
-
-            {/* 3D Extruded Depth Shadow */}
-            <text
-              x="10"
-              y="103"
-              fill="#190814"
-              fontFamily="'Hind Siliguri', sans-serif"
-              fontWeight="700"
-              fontSize="78"
-              letterSpacing="-1"
-            >
-              মাথা গরম
-            </text>
-
-            {/* Metallic Face */}
-            <text
-              x="6"
-              y="98"
-              fill="url(#mgMetal)"
-              stroke="rgba(255,255,255,0.38)"
-              strokeWidth="1.1"
-              filter="url(#mgMetallicGlow)"
-              fontFamily="'Hind Siliguri', sans-serif"
-              fontWeight="700"
-              fontSize="78"
-              letterSpacing="-1"
-            >
-              মাথা গরম
-            </text>
-
-            {/* Animated Light Sweep Overlay */}
-            <text
-              x="6"
-              y="98"
-              fill="url(#mgLightSweep)"
-              fontFamily="'Hind Siliguri', sans-serif"
-              fontWeight="700"
-              fontSize="78"
-              letterSpacing="-1"
-            >
-              মাথা গরম
-            </text>
-
-            <text
-              x="10"
-              y="130"
-              fill="#d4d4d8"
-              fontFamily="'Bricolage Grotesque', sans-serif"
-              fontWeight="800"
-              fontSize="20"
-              letterSpacing="8"
-            >
-              MATHA GOROM
-            </text>
-          </svg>
-
-          <p className="text-sm sm:text-base lg:text-xl text-zinc-100 font-semibold tracking-wide">
-            তোর ধৈর্যের শেষ পরীক্ষা!
-          </p>
-          {playerName && (
-            <p className="text-xs lg:text-sm text-[#22ff88] font-medium">
-              খেলোয়াড়: {playerName}
+          <div className="animate-subtitle-reveal flex flex-col gap-0.5">
+            <p className="text-xs sm:text-base lg:text-xl text-zinc-100 font-semibold tracking-wide">
+              তোর ধৈর্যের শেষ পরীক্ষা!
             </p>
-          )}
+            {playerName && (
+              <p className="text-[11px] sm:text-xs lg:text-sm text-[#22ff88] font-medium">
+                খেলোয়াড়: {playerName}
+              </p>
+            )}
+          </div>
         </div>
 
-        {/* 5 Frosted-Glass Main Menu Buttons */}
-        <nav className="w-full max-w-xs lg:max-w-sm flex flex-col gap-2 lg:gap-2.5" aria-label="মূল মেনু">
-          {/* 1. Primary Focus: খেলা শুরু */}
-          <button
-            type="button"
-            onClick={onStart}
-            className="w-full py-2.5 lg:py-3.5 px-5 lg:px-6 rounded-xl bg-gradient-to-r from-[#ff2e4c] to-[#c81d5c] hover:from-[#ff4560] hover:to-[#e0286b] active:scale-[0.98] text-white font-bold text-base lg:text-lg border border-white/25 flex items-center justify-between transition-all animate-glow-red cursor-pointer whitespace-nowrap"
-          >
-            <span className="flex items-center gap-3">
-              <Play className="w-4 h-4 lg:w-5 lg:h-5 fill-current" />
-              <span>খেলা শুরু</span>
-            </span>
-            <span className="text-xs font-mono-tabular text-white/80">Enter</span>
-          </button>
-
-          <div className="grid grid-cols-2 gap-2 lg:gap-2.5">
-            {/* 2. লেভেল নির্বাচন */}
-            <button
-              type="button"
-              onClick={onOpenLevelSelect}
-              className="py-2 lg:py-3 px-3.5 lg:px-4 rounded-xl glass-panel hover:bg-white/10 active:scale-[0.98] border border-white/12 hover:border-[#a855f7]/60 text-zinc-100 font-semibold text-xs lg:text-sm flex items-center gap-2 lg:gap-2.5 transition-all cursor-pointer whitespace-nowrap"
+        {/* Liquid-Glass Main Menu Buttons */}
+        <nav
+          className="w-full max-w-[310px] sm:max-w-[340px] lg:max-w-sm flex flex-col gap-1.5 sm:gap-2 lg:gap-2.5 animate-liquid-enter"
+          aria-label="মূল মেনু"
+        >
+          {/* 1. Primary CTA: খেলা শুরু */}
+          <div data-start-game="true">
+            <LiquidButton
+              onClick={() => navigateWithTransition(onStart)}
+              rippleColor="rgba(255, 255, 255, 0.45)"
+              className="w-full py-2 sm:py-2.5 lg:py-3.5 px-4 sm:px-5 lg:px-6 rounded-xl bg-gradient-to-r from-[#ff2e4c] via-[#d81b60] to-[#9d4edd] animate-gradient-flow text-white font-bold text-sm sm:text-base lg:text-lg border border-white/30 hover:border-white/55 animate-glow-red whitespace-nowrap"
             >
-              <Grid className="w-4 h-4 text-[#a855f7] shrink-0" />
-              <span className="truncate">লেভেল নির্বাচন</span>
-            </button>
+              <span className="flex items-center gap-2.5 sm:gap-3">
+                <Play className="w-4 h-4 lg:w-5 lg:h-5 fill-current shrink-0" />
+                <span>খেলা শুরু</span>
+              </span>
+              <span className="hidden sm:inline text-xs font-mono-tabular text-white/85">Enter</span>
+            </LiquidButton>
+          </div>
 
-            {/* 3. আমার রেকর্ড */}
-            <button
-              type="button"
-              onClick={onOpenRecords}
-              className="py-2 lg:py-3 px-3.5 lg:px-4 rounded-xl glass-panel hover:bg-white/10 active:scale-[0.98] border border-white/12 hover:border-[#22ff88]/60 text-zinc-100 font-semibold text-xs lg:text-sm flex items-center gap-2 lg:gap-2.5 transition-all cursor-pointer whitespace-nowrap"
+          {/* 4 Frosted-Glass Secondary Buttons */}
+          <div className="grid grid-cols-2 gap-1.5 sm:gap-2 lg:gap-2.5">
+            <LiquidButton
+              onPointerEnter={() => homeVoiceEngine.reactToButtonTouch('button_touch')}
+              onClick={() => navigateWithTransition(onOpenLevelSelect)}
+              rippleColor="rgba(168, 85, 247, 0.42)"
+              className="py-2 sm:py-2.5 lg:py-3 px-3 sm:px-3.5 lg:px-4 rounded-xl glass-panel hover:bg-white/10 border border-white/14 hover:border-[#a855f7]/65 text-zinc-100 font-semibold text-xs lg:text-sm whitespace-nowrap"
             >
-              <Trophy className="w-4 h-4 text-[#22ff88] shrink-0" />
-              <span className="truncate">আমার রেকর্ড</span>
-            </button>
+              <span className="flex items-center gap-2 min-w-0">
+                <Grid className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#a855f7] shrink-0" />
+                <span className="truncate">লেভেল নির্বাচন</span>
+              </span>
+            </LiquidButton>
 
-            {/* 4. সেটিংস */}
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="py-2 lg:py-3 px-3.5 lg:px-4 rounded-xl glass-panel hover:bg-white/10 active:scale-[0.98] border border-white/12 hover:border-[#ff2e4c]/60 text-zinc-100 font-semibold text-xs lg:text-sm flex items-center gap-2 lg:gap-2.5 transition-all cursor-pointer whitespace-nowrap"
+            <LiquidButton
+              onPointerEnter={() => homeVoiceEngine.reactToButtonTouch('button_touch')}
+              onClick={() => navigateWithTransition(onOpenRecords)}
+              rippleColor="rgba(34, 255, 136, 0.36)"
+              className="py-2 sm:py-2.5 lg:py-3 px-3 sm:px-3.5 lg:px-4 rounded-xl glass-panel hover:bg-white/10 border border-white/14 hover:border-[#22ff88]/65 text-zinc-100 font-semibold text-xs lg:text-sm whitespace-nowrap"
             >
-              <Settings className="w-4 h-4 text-[#ff2e4c] shrink-0" />
-              <span className="truncate">সেটিংস</span>
-            </button>
+              <span className="flex items-center gap-2 min-w-0">
+                <Trophy className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#22ff88] shrink-0" />
+                <span className="truncate">আমার রেকর্ড</span>
+              </span>
+            </LiquidButton>
 
-            {/* 5. গেম সম্পর্কে */}
-            <button
-              type="button"
-              onClick={onOpenAbout}
-              className="py-2 lg:py-3 px-3.5 lg:px-4 rounded-xl glass-panel hover:bg-white/10 active:scale-[0.98] border border-white/12 hover:border-white/35 text-zinc-100 font-semibold text-xs lg:text-sm flex items-center gap-2 lg:gap-2.5 transition-all cursor-pointer whitespace-nowrap"
+            <LiquidButton
+              onPointerEnter={() => homeVoiceEngine.reactToButtonTouch('button_touch')}
+              onClick={() => navigateWithTransition(onOpenSettings)}
+              rippleColor="rgba(255, 46, 76, 0.38)"
+              className="py-2 sm:py-2.5 lg:py-3 px-3 sm:px-3.5 lg:px-4 rounded-xl glass-panel hover:bg-white/10 border border-white/14 hover:border-[#ff2e4c]/65 text-zinc-100 font-semibold text-xs lg:text-sm whitespace-nowrap"
             >
-              <Info className="w-4 h-4 text-zinc-300 shrink-0" />
-              <span className="truncate">গেম সম্পর্কে</span>
-            </button>
+              <span className="flex items-center gap-2 min-w-0">
+                <Settings className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#ff2e4c] shrink-0" />
+                <span className="truncate">সেটিংস</span>
+              </span>
+            </LiquidButton>
+
+            <LiquidButton
+              onPointerEnter={() => homeVoiceEngine.reactToButtonTouch('button_touch')}
+              onClick={() => navigateWithTransition(onOpenAbout)}
+              rippleColor="rgba(255, 255, 255, 0.3)"
+              className="py-2 sm:py-2.5 lg:py-3 px-3 sm:px-3.5 lg:px-4 rounded-xl glass-panel hover:bg-white/10 border border-white/14 hover:border-white/40 text-zinc-100 font-semibold text-xs lg:text-sm whitespace-nowrap"
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <Info className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-zinc-300 shrink-0" />
+                <span className="truncate">গেম সম্পর্কে</span>
+              </span>
+            </LiquidButton>
           </div>
         </nav>
 
-        {/* Single flat control hint line */}
+        {/* Quiet single-line keyboard hint on desktop */}
         <p className="hidden lg:block text-xs text-zinc-400">
           A/D বা তীর: দৌড় · Space/W: লাফ · R: রিস্টার্ট · Esc: বিরতি
         </p>

@@ -2,6 +2,7 @@ import { getDifficultyTier, getWorldThemeForLevel } from './themes';
 import type {
   CheckpointDef,
   DoorDef,
+  EvolutionDirective,
   GravityZoneDef,
   HazardDef,
   LevelDef,
@@ -10,6 +11,7 @@ import type {
   TrapPersonality,
   TriggerZoneDef,
   TrollButtonDef,
+  UndergroundHunterType,
 } from './types';
 
 interface PersonalityDef {
@@ -147,6 +149,13 @@ export function validateAndRepairLevel(level: LevelDef): LevelDef {
   const MAX_GAP = 165;
   const MAX_CLIMB = 92;
 
+  // 1. Spawn safety guarantee: never allow a hazard directly overlapping spawn
+  level.hazards = level.hazards.filter((h) => {
+    const nearSpawnX = h.x + h.w > level.spawn.x - 16 && h.x < level.spawn.x + 68;
+    const nearSpawnY = Math.abs(h.y - (level.spawn.y + 24)) < 58;
+    return !(nearSpawnX && nearSpawnY && h.kind !== 'fake_spike');
+  });
+
   const traversable = level.platforms.filter(
     (p) =>
       p.kind !== 'fake_solid' &&
@@ -154,7 +163,6 @@ export function validateAndRepairLevel(level: LevelDef): LevelDef {
       p.kind !== 'falling_trap'
   );
 
-  // Reachability graph over traversable platforms (accounting for moving/rotating/teleport reach)
   const effectiveBox = (p: PlatformDef) => {
     if (p.kind === 'moving') {
       const minX = Math.min(p.x, p.x + (p.dx ?? 0));
@@ -189,9 +197,8 @@ export function validateAndRepairLevel(level: LevelDef): LevelDef {
     const ba = effectiveBox(a);
     const bb = effectiveBox(b);
     const horizGap = Math.max(0, bb.x1 - ba.x2, ba.x1 - bb.x2);
-    const climbNeeded = ba.yTop - bb.yTop; // positive when b is higher
+    const climbNeeded = ba.yTop - bb.yTop;
     if (climbNeeded > MAX_CLIMB) {
-      // Allow gravity zone bypass if a gravityZone spans between them
       const hasGrav = (level.gravityZones ?? []).some(
         (gz) => gz.x <= Math.max(ba.x2, bb.x2) && gz.x + gz.w >= Math.min(ba.x1, bb.x1)
       );
@@ -200,27 +207,93 @@ export function validateAndRepairLevel(level: LevelDef): LevelDef {
     return horizGap <= MAX_GAP;
   };
 
-  // Sort platforms left-to-right and ensure chain reachability from spawn platform
   const sorted = [...traversable].sort((a, b) => a.x - b.x);
   if (sorted.length === 0) return level;
 
-  const visited = new Set<string>([sorted[0].id]);
-  const queue = [sorted[0]];
-  while (queue.length > 0) {
-    const curr = queue.shift()!;
-    for (const next of sorted) {
-      if (!visited.has(next.id) && canReach(curr, next)) {
-        visited.add(next.id);
-        queue.push(next);
+  const spawnPlat =
+    sorted.find(
+      (p) =>
+        p.x <= level.spawn.x + 28 &&
+        p.x + p.w >= level.spawn.x &&
+        p.y >= level.spawn.y
+    ) ?? sorted[0];
+
+  const computeReachableFrom = (startPlat: PlatformDef): Set<string> => {
+    const visited = new Set<string>([startPlat.id]);
+    const queue = [startPlat];
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      for (const next of sorted) {
+        if (!visited.has(next.id) && canReach(curr, next)) {
+          visited.add(next.id);
+          queue.push(next);
+        }
       }
     }
-  }
+    return visited;
+  };
+
+  const bridgeTarget = (visited: Set<string>, targetX: number, targetY: number, tag: string) => {
+    const goalPlat =
+      sorted.find(
+        (p) => p.x <= targetX + 40 && p.x + p.w >= targetX - 40 && Math.abs(p.y - targetY) <= 95
+      ) ?? sorted[sorted.length - 1];
+    if (!goalPlat || visited.has(goalPlat.id)) return;
+
+    const furthest = sorted
+      .filter((p) => visited.has(p.id) && p.x <= goalPlat.x + 80)
+      .sort((a, b) => b.x + b.w - (a.x + a.w))[0] ?? sorted[0];
+
+    if (furthest && furthest.id !== goalPlat.id) {
+      const startX = furthest.x + furthest.w;
+      const endX = goalPlat.x;
+      const span = endX - startX;
+      if (span > 140) {
+        const steps = Math.ceil(span / 145);
+        for (let s = 1; s < steps; s++) {
+          const frac = s / steps;
+          const repairPlat: PlatformDef = {
+            id: `repair_${level.id}_${tag}_${s}`,
+            x: Math.round(startX + span * frac - 45),
+            y: Math.round(furthest.y + (goalPlat.y - furthest.y) * frac),
+            w: 96,
+            h: 22,
+            kind: 'solid',
+          };
+          level.platforms.push(repairPlat);
+          sorted.push(repairPlat);
+        }
+      } else if (furthest.y - goalPlat.y > MAX_CLIMB) {
+        const midPlat: PlatformDef = {
+          id: `repair_step_${level.id}_${tag}`,
+          x: Math.round((furthest.x + furthest.w + goalPlat.x) / 2 - 48),
+          y: Math.round((furthest.y + goalPlat.y) / 2),
+          w: 96,
+          h: 22,
+          kind: 'solid',
+        };
+        level.platforms.push(midPlat);
+        sorted.push(midPlat);
+      }
+    }
+  };
 
   const realDoors = level.doors.filter((d) => !d.isFake);
   const targetDoor = realDoors[0] ?? level.doors[0];
   if (!targetDoor) return level;
 
-  // Check if any visited platform sits under or near the real door
+  // Verify spawn -> real checkpoints -> real door reachability
+  let visited = computeReachableFrom(spawnPlat);
+  for (const cp of (level.checkpoints ?? []).filter((c) => !c.isTroll)) {
+    const cpReached = sorted.some(
+      (p) => visited.has(p.id) && p.x <= cp.x + 50 && p.x + p.w >= cp.x - 50 && Math.abs(p.y - cp.y) <= 85
+    );
+    if (!cpReached) {
+      bridgeTarget(visited, cp.x, cp.y, `cp_${cp.id}`);
+      visited = computeReachableFrom(spawnPlat);
+    }
+  }
+
   const doorReached = sorted.some(
     (p) =>
       visited.has(p.id) &&
@@ -228,59 +301,359 @@ export function validateAndRepairLevel(level: LevelDef): LevelDef {
       p.x + p.w >= targetDoor.x - 70 &&
       Math.abs(p.y - (targetDoor.y + targetDoor.h)) <= 90
   );
-
   if (!doorReached) {
-    // Bridge the furthest visited platform to the door's supporting platform safely
-    const furthest = sorted
-      .filter((p) => visited.has(p.id))
-      .sort((a, b) => b.x + b.w - (a.x + a.w))[0];
-    const goalPlat =
-      sorted.find(
-        (p) =>
-          p.x <= targetDoor.x + targetDoor.w &&
-          p.x + p.w >= targetDoor.x &&
-          Math.abs(p.y - (targetDoor.y + targetDoor.h)) <= 40
-      ) ?? sorted[sorted.length - 1];
-
-    if (furthest && goalPlat && furthest.id !== goalPlat.id) {
-      const startX = furthest.x + furthest.w;
-      const endX = goalPlat.x;
-      const span = endX - startX;
-      if (span > 140) {
-        const steps = Math.ceil(span / 150);
-        for (let s = 1; s < steps; s++) {
-          const frac = s / steps;
-          level.platforms.push({
-            id: `repair_${level.id}_${s}`,
-            x: Math.round(startX + span * frac - 45),
-            y: Math.round(furthest.y + (goalPlat.y - furthest.y) * frac),
-            w: 90,
-            h: 22,
-            kind: 'solid',
-          });
-        }
-      }
-    }
+    bridgeTarget(visited, targetDoor.x, targetDoor.y + targetDoor.h, 'door');
   }
 
   return level;
 }
 
 /**
+ * Applies Devil Evolution Engine directives to an assembled level so every
+ * elimination genuinely mutates layout, traps, routes, environment, and AI strategy
+ * while strictly remaining fair and completable.
+ */
+export function applyEvolutionMutator(
+  level: LevelDef,
+  directive?: EvolutionDirective,
+  profile?: PlayerBehaviorProfile
+): LevelDef {
+  if (!directive) return validateAndRepairLevel(level);
+
+  const evoRand = mulberry32(
+    seedForLevel(level.id * 97 + directive.evolutionVersion * 131 + directive.attemptCount * 17)
+  );
+  const v = directive.selectedVariation;
+  const worldW = level.worldWidth ?? 2100;
+  const worldH = level.worldHeight ?? 720;
+
+  // Find wide solid platforms safely beyond spawn zone for structural pranks
+  const midSolids = level.platforms.filter(
+    (p) =>
+      p.kind === 'solid' &&
+      p.w >= 115 &&
+      p.x > level.spawn.x + 260 &&
+      p.x < worldW - 240
+  );
+
+  // 1. Memorized spot mutation: if player died near same X previously, swap mechanic there!
+  if (directive.swapMemorizedZoneX !== null) {
+    const zx = directive.swapMemorizedZoneX;
+    for (const h of level.hazards) {
+      if (Math.abs(h.x - zx) < 120 && Math.abs(h.x - level.spawn.x) > 150) {
+        if (h.kind === 'pop_spike') {
+          h.kind = 'falling_spike';
+          h.dir = 'down';
+          h.y = Math.max(80, h.y - 210);
+          h.stealth = true;
+          h.triggerX = h.x - 32;
+          h.aiPersonality = 'predictor';
+        } else if (h.kind === 'falling_spike') {
+          h.kind = 'pop_spike';
+          h.dir = 'up';
+          h.y = Math.min(worldH - 160, h.y + 190);
+          h.triggerRadius = 82;
+          h.aiPersonality = 'hunter';
+        } else if (h.kind === 'static_spike') {
+          h.kind = 'moving_spike';
+          h.stealth = true;
+          h.triggerRadius = 110;
+          h.moveRangeX = 56;
+          h.moveSpeed = 148;
+          h.aiPersonality = 'guardian';
+        }
+      }
+    }
+    for (const p of level.platforms) {
+      if (Math.abs(p.x - zx) < 110 && p.w >= 75 && p.x > level.spawn.x + 200) {
+        if (p.kind === 'crumble') {
+          p.kind = 'hidden_hole';
+          p.crumbleDelay = 0.16;
+        } else if (p.kind === 'hidden_hole') {
+          p.kind = 'temp_safe';
+          p.activeDuration = 1.9;
+          p.offDuration = 0.95;
+        }
+      }
+    }
+  }
+
+  // 2. Category & Habit Counter Structural Mutations
+  if (directive.forceEnvWind !== undefined) {
+    level.envEventsEnabled = true;
+    const anchor = midSolids[Math.floor(midSolids.length * 0.45)];
+    if (anchor) {
+      level.triggers = level.triggers ?? [];
+      level.triggers.push({
+        id: `evo_wind_${level.id}_${directive.evolutionVersion}`,
+        x: anchor.x + 12,
+        y: anchor.y - 160,
+        w: Math.max(120, anchor.w),
+        h: 170,
+        effect: 'env_shift',
+        duration: 3.1,
+        envWindX: directive.forceEnvWind,
+        message: directive.forceEnvWind > 0 ? 'হঠাৎ প্রবল দক্ষিণা ঝড়! →' : '← উল্টো সাইক্লোন ঝড়!',
+      });
+    }
+  }
+
+  if (directive.forceControlReverse && midSolids.length > 0) {
+    const safePad = midSolids.find((p) => p.w >= 140) ?? midSolids[0];
+    if (safePad) {
+      level.triggers = level.triggers ?? [];
+      level.triggers.push({
+        id: `evo_rev_${level.id}_${directive.evolutionVersion}`,
+        x: safePad.x + 18,
+        y: safePad.y - 130,
+        w: Math.max(96, safePad.w - 36),
+        h: 140,
+        effect: 'reverse_controls',
+        duration: 2.5,
+        message: 'কন্ট্রোল উল্টে গেছে! মাথা ঠান্ডা রাখ!',
+      });
+    }
+  }
+
+  if (directive.forceFakeCheckpointDecoy && midSolids.length > 1) {
+    const decoyPad = midSolids[Math.floor(evoRand() * midSolids.length)];
+    const hasRealCpNear = (level.checkpoints ?? []).some((c) => Math.abs(c.x - decoyPad.x) < 160);
+    if (!hasRealCpNear) {
+      const trigId = `evo_cp_trap_${level.id}_${directive.evolutionVersion}`;
+      level.checkpoints = level.checkpoints ?? [];
+      level.checkpoints.push({
+        id: `evo_fake_cp_${directive.evolutionVersion}`,
+        x: decoyPad.x + Math.round(decoyPad.w * 0.52),
+        y: decoyPad.y,
+        isTroll: true,
+        activatesTriggerId: trigId,
+        surpriseShift: directive.evolutionTier >= 2,
+      });
+      level.hazards.push({
+        id: `evo_cp_drop_${directive.evolutionVersion}`,
+        x: decoyPad.x + Math.round(decoyPad.w * 0.52) - 14,
+        y: Math.max(70, decoyPad.y - 230),
+        w: 28,
+        h: 22,
+        dir: 'down',
+        kind: 'falling_spike',
+        stealth: true,
+        activateOnTriggerId: trigId,
+        aiPersonality: 'deception',
+      });
+    }
+  }
+
+  if (directive.forceInvisibleSafeRoute && midSolids.length > 1) {
+    const anchor = midSolids[Math.min(midSolids.length - 1, 1)];
+    const skyY = Math.max(180, anchor.y - 84);
+    level.platforms.push({
+      id: `evo_sky_inv1_${directive.evolutionVersion}`,
+      x: anchor.x + 25,
+      y: skyY,
+      w: 88,
+      h: 18,
+      kind: 'invisible_safe',
+      isSecret: true,
+    });
+    level.platforms.push({
+      id: `evo_sky_inv2_${directive.evolutionVersion}`,
+      x: anchor.x + 150,
+      y: skyY - 38,
+      w: 112,
+      h: 20,
+      kind: 'solid',
+      isSecret: true,
+      label: 'বিকল্প আকাশ-পথ',
+    });
+    level.triggers = level.triggers ?? [];
+    level.triggers.push({
+      id: `evo_sec_tz_${directive.evolutionVersion}`,
+      x: anchor.x + 155,
+      y: skyY - 92,
+      w: 100,
+      h: 58,
+      effect: 'secret_found',
+      message: 'গোপন বিকল্প পথ আবিষ্কার!',
+    });
+  }
+
+  if (directive.forceIllusionFakeSpikes && midSolids.length > 0) {
+    const pad = midSolids[Math.floor(evoRand() * midSolids.length)];
+    level.hazards.push({
+      id: `evo_fakesp_${directive.evolutionVersion}`,
+      x: pad.x + 24,
+      y: pad.y - 20,
+      w: 28,
+      h: 20,
+      dir: 'up',
+      kind: 'fake_spike',
+    });
+    if (pad.w >= 135) {
+      level.hazards.push({
+        id: `evo_realpop_${directive.evolutionVersion}`,
+        x: pad.x + pad.w - 48,
+        y: pad.y - 20,
+        w: 26,
+        h: 20,
+        dir: 'up',
+        kind: 'pop_spike',
+        hunterType: 'ambush_hunter',
+        minX: pad.x + Math.round(pad.w * 0.45),
+        maxX: pad.x + pad.w - 6,
+        triggerRadius: 72,
+        aiPersonality: v.preferredPersonality,
+      });
+    }
+  }
+
+  if ((directive.counterMode === 'early_jump' || profile?.habitFlags.jumpHabit) && midSolids.length > 0) {
+    const pad = midSolids[Math.floor(evoRand() * midSolids.length)];
+    level.platforms.push({
+      id: `evo_bonk_${directive.evolutionVersion}`,
+      x: pad.x + Math.round(pad.w * 0.35),
+      y: pad.y - 108,
+      w: 44,
+      h: 22,
+      kind: 'invisible_block',
+      aiPersonality: 'predictor',
+    });
+  }
+
+  if (directive.forceTempSafeStagger) {
+    let idx = 0;
+    for (const p of level.platforms) {
+      if (p.kind === 'temp_safe') {
+        idx += 1;
+        p.phaseOffset = ((p.phaseOffset ?? 0) + idx * 0.85 + (directive.evolutionVersion % 3) * 0.5) % 3.1;
+      } else if (p.kind === 'crumble') {
+        p.crumbleDelay = clamp((p.crumbleDelay ?? 0.3) - 0.04, 0.22, 0.36);
+      }
+    }
+  }
+
+  if (directive.forceMultiStageTrigger && midSolids.length > 0) {
+    const pad = midSolids[midSolids.length - 1];
+    const trigId = `evo_mst_${directive.evolutionVersion}`;
+    level.triggers = level.triggers ?? [];
+    level.triggers.push({
+      id: trigId,
+      x: pad.x + 14,
+      y: pad.y - 120,
+      w: 54,
+      h: 120,
+      effect: 'activate_traps',
+      triggerWhen: v.id === 'tim_3_jump_over_bite' ? 'jump_over' : 'enter',
+      message: 'বহু-ধাপের ফাঁদ সক্রিয়!',
+    });
+    level.platforms.push({
+      id: `evo_mst_wall_${directive.evolutionVersion}`,
+      x: pad.x + Math.round(pad.w * 0.56),
+      y: pad.y - 84,
+      w: 24,
+      h: 64,
+      kind: 'invisible_block',
+      appearOnTriggerId: trigId,
+      aiPersonality: 'guardian',
+    });
+  }
+
+  if (directive.forceGravityTwist && (level.gravityZones?.length ?? 0) === 0 && midSolids.length > 1) {
+    const pad = midSolids[Math.floor(midSolids.length * 0.5)];
+    level.gravityZones = level.gravityZones ?? [];
+    level.platforms.push({
+      id: `evo_gz_ceil_${directive.evolutionVersion}`,
+      x: pad.x - 10,
+      y: Math.max(95, pad.y - 235),
+      w: Math.max(150, pad.w + 20),
+      h: 28,
+      kind: 'solid',
+    });
+    level.gravityZones.push({
+      id: `evo_gz_${directive.evolutionVersion}`,
+      x: pad.x,
+      y: Math.max(85, pad.y - 245),
+      w: pad.w,
+      h: 250,
+      gravityScale: -1,
+      label: 'উল্টো গ্রেভিটি!',
+    });
+  }
+
+  if (directive.forceFakeDoorFlip && level.doors.length >= 2) {
+    const realDoor = level.doors.find((d) => !d.isFake && !d.isFinalPhase1Door);
+    const fakeDoor = level.doors.find((d) => d.isFake);
+    if (realDoor && fakeDoor && !realDoor.requiresSwitchId) {
+      // Swap X/Y cleanly while verifying floor support
+      const rx = realDoor.x;
+      const ry = realDoor.y;
+      realDoor.x = fakeDoor.x;
+      realDoor.y = fakeDoor.y;
+      fakeDoor.x = rx;
+      fakeDoor.y = ry;
+    }
+  } else if (v.categoryId === 'fake_exit' && v.id === 'fex_2_runner_door') {
+    const realDoor = level.doors.find((d) => !d.isFake && !d.isFinalPhase1Door);
+    if (realDoor && !realDoor.evadesApproach) {
+      realDoor.evadesApproach = true;
+      realDoor.evadeOffsets = [{ x: Math.max(level.spawn.x + 300, realDoor.x - 135), y: realDoor.y }];
+    }
+  }
+
+  if (v.categoryId === 'unexpected_level_transition' && midSolids.length > 0) {
+    const pad = midSolids[Math.floor(midSolids.length * 0.35)];
+    level.triggers = level.triggers ?? [];
+    level.triggers.push({
+      id: `evo_shift_${directive.evolutionVersion}`,
+      x: pad.x + 20,
+      y: pad.y - 120,
+      w: 65,
+      h: 120,
+      effect: 'surprise_shift',
+      message: 'ম্যাপে অপ্রত্যাশিত রূপান্তর!',
+    });
+  }
+
+  // Propagate evolved AI personality to unassigned traps
+  const groupTag = `evo_net_${level.id}_${directive.evolutionVersion}`;
+  for (let i = 0; i < level.hazards.length; i++) {
+    const h = level.hazards[i];
+    if (!h.aiPersonality && h.kind !== 'fake_spike') {
+      h.aiPersonality = i % 2 === 0 ? v.preferredPersonality : 'guardian';
+      h.aiGroupId = h.aiGroupId ?? groupTag;
+    }
+  }
+
+  // Update evolved title/subtitle hints subtly
+  level.personality = v.categoryBn;
+  level.prankMechanic = `${v.categoryBn} · ${v.titleBn}`;
+  if (directive.evolvedTitleTwist) {
+    level.subtitle = directive.evolvedTitleTwist + ' — ' + v.subtitleTwistBn;
+  }
+
+  return validateAndRepairLevel(level);
+}
+
+/**
  * Expands handcrafted Levels 1-20 into multi-screen worlds (2000-2750px wide)
  * while keeping each level's signature troll finale 100% intact after a real mid-checkpoint!
  */
-export function expandStoryLevel(base: LevelDef, profile?: PlayerBehaviorProfile): LevelDef {
+export function expandStoryLevel(
+  base: LevelDef,
+  profile?: PlayerBehaviorProfile,
+  directive?: EvolutionDirective
+): LevelDef {
   const theme = getWorldThemeForLevel(base.id, false);
   const personality = pickPersonality(base.id);
-  const rand = mulberry32(seedForLevel(base.id * 31 + 7 + (profile?.roundsAnalyzed ?? 0)));
+  const evoSalt = (directive?.evolutionVersion ?? 0) * 101 + (directive?.attemptCount ?? 0) * 19;
+  const rand = mulberry32(seedForLevel(base.id * 31 + 7 + (profile?.roundsAnalyzed ?? 0) * 13 + evoSalt));
 
   const shiftX = base.id <= 3 ? 980 : 1220;
   const shiftY = 120;
   const worldWidth = shiftX + 960;
   const worldHeight = 720;
   const floorY = 580; // matches base 460 + shiftY 120
-  const padBonus = profile && profile.adaptiveDifficultyScore < 0.35 ? 16 : 0;
+  const padBonus = (profile && profile.adaptiveDifficultyScore < 0.35) || directive?.softenDifficulty ? 16 : 0;
 
   const prefixPlatforms: PlatformDef[] = [];
   const prefixHazards: HazardDef[] = [];
@@ -391,6 +764,12 @@ export function expandStoryLevel(base: LevelDef, profile?: PlayerBehaviorProfile
             : profile?.habitFlags.waitingHabit
               ? 'hunter'
               : 'guardian';
+        const hChoice: UndergroundHunterType =
+          pChoice === 'predictor'
+            ? 'adaptive_hunter'
+            : pChoice === 'hunter'
+              ? 'fast_hunter'
+              : 'stalker';
         prefixHazards.push({
           id: `pre_h_${base.id}_${modIdx}`,
           x: nextX + Math.round(width * 0.55),
@@ -399,6 +778,9 @@ export function expandStoryLevel(base: LevelDef, profile?: PlayerBehaviorProfile
           h: 20,
           dir: 'up',
           kind: rand() > 0.35 ? 'pop_spike' : 'static_spike',
+          hunterType: hChoice,
+          minX: nextX + 8,
+          maxX: nextX + width - 8,
           triggerRadius: 78,
           aiPersonality: pChoice,
           aiGroupId: groupTag,
@@ -566,9 +948,9 @@ export function expandStoryLevel(base: LevelDef, profile?: PlayerBehaviorProfile
   const expanded: LevelDef = {
     ...base,
     themeId: base.themeId ?? theme.id,
-    seed: seedForLevel(base.id),
+    seed: seedForLevel(base.id + evoSalt),
     personality: personality.label,
-    envEventsEnabled: base.id >= 7,
+    envEventsEnabled: base.id >= 7 || Boolean(directive?.forceEnvWind),
     worldWidth,
     worldHeight,
     spawn: { x: 65, y: floorY - 44 },
@@ -582,7 +964,7 @@ export function expandStoryLevel(base: LevelDef, profile?: PlayerBehaviorProfile
     phase2Override: shiftedPhase2,
   };
 
-  return validateAndRepairLevel(expanded);
+  return applyEvolutionMutator(expanded, directive, profile);
 }
 
 /**
@@ -592,15 +974,19 @@ export function expandStoryLevel(base: LevelDef, profile?: PlayerBehaviorProfile
  */
 export function generateInfiniteLevel(
   levelId: number,
-  profile?: PlayerBehaviorProfile
+  profile?: PlayerBehaviorProfile,
+  directive?: EvolutionDirective
 ): LevelDef {
-  // Incorporate roundsAnalyzed gently into generation seed so next rounds adapt dynamically
-  const adaptSalt = (profile?.roundsAnalyzed ?? 0) * 17;
+  // Incorporate roundsAnalyzed + evolutionVersion so EVERY elimination produces a genuinely distinct map
+  const adaptSalt =
+    (profile?.roundsAnalyzed ?? 0) * 17 +
+    (directive?.evolutionVersion ?? 0) * 101 +
+    (directive?.attemptCount ?? 0) * 19;
   const seed = seedForLevel(levelId + adaptSalt);
   const rand = mulberry32(seed);
   const theme = getWorldThemeForLevel(levelId, false);
   const tier = getDifficultyTier(levelId);
-  const personality = pickPersonality(levelId);
+  const personality = pickPersonality(levelId + (directive?.evolutionVersion ?? 0));
   const diffScore = profile?.adaptiveDifficultyScore ?? 0.45;
   const habits = profile?.habitFlags;
 
@@ -651,6 +1037,9 @@ export function generateInfiniteLevel(
       h: 20,
       dir: 'up',
       kind: 'pop_spike',
+      hunterType: 'ambush_hunter',
+      minX: 118,
+      maxX: 215,
       activateOnTriggerId: `tz_spawn_wait_${levelId}`,
       aiPersonality: 'hunter',
       aiGroupId: `chain_${levelId}_0`,
@@ -684,19 +1073,25 @@ export function generateInfiniteLevel(
   if (habits?.predictablePattern) {
     weightedPool.push('gravity', 'kinetic', 'puzzle_switch');
   }
+  if (directive?.selectedVariation.preferredModule) {
+    weightedPool.push(directive.selectedVariation.preferredModule, directive.selectedVariation.preferredModule);
+  }
 
   // Adaptive timing/width tuning within strict fairness limits
   const speedScale = clamp(1 + (levelId - 20) * 0.007 + (diffScore - 0.45) * 0.25, 0.9, 1.72);
   const crumbleTime = clamp(0.32 - Math.min(0.12, (levelId - 20) * 0.001) + (diffScore < 0.35 ? 0.05 : 0), 0.2, 0.36);
-  const padBonus = diffScore < 0.35 ? 16 : 0;
+  const padBonus = diffScore < 0.35 || directive?.softenDifficulty ? 16 : 0;
 
   for (let s = 0; s < sectionCount; s++) {
-    let mType = weightedPool[Math.floor(rand() * weightedPool.length)];
+    let mType =
+      s === 1 && directive?.selectedVariation.preferredModule
+        ? directive.selectedVariation.preferredModule
+        : weightedPool[Math.floor(rand() * weightedPool.length)];
     if (mType === lastModuleType) {
       const idx = weightedPool.indexOf(mType);
       mType = weightedPool[(idx + 1) % weightedPool.length];
     }
-    if (s % 2 === 1 && !habits?.predictablePattern) {
+    if (s % 2 === 1 && !habits?.predictablePattern && s !== 1) {
       if (personality.id === 'kinetic') mType = 'kinetic';
       else if (personality.id === 'gravity') mType = 'gravity';
       else if (personality.id === 'patience') mType = 'temp_safe';
@@ -762,6 +1157,13 @@ export function generateInfiniteLevel(
         }
 
         if (!isDisguisedCrumble && rand() < 0.55) {
+          const hunterChoices: UndergroundHunterType[] = [
+            'slow_hunter',
+            'stalker',
+            'fast_hunter',
+            'adaptive_hunter',
+          ];
+          const chosenHunter = hunterChoices[(levelId + s + i) % hunterChoices.length];
           hazards.push({
             id: `g_pop_${levelId}_${s}_${i}`,
             x: nx + Math.round(w * 0.45),
@@ -770,6 +1172,9 @@ export function generateInfiniteLevel(
             h: 20,
             dir: 'up',
             kind: 'pop_spike',
+            hunterType: chosenHunter,
+            minX: nx + 6,
+            maxX: nx + w - 6,
             triggerRadius: 78,
             aiPersonality: i === 0 ? 'hunter' : 'guardian',
             aiGroupId: sectionChainId,
@@ -1079,6 +1484,37 @@ export function generateInfiniteLevel(
         aiPersonality: 'guardian',
         aiGroupId: `chain_${levelId}_${Math.floor(s / 2)}`,
       });
+      // Partitioned non-overlapping Left & Right Underground Hunter Zones on the 320px puzzle deck
+      hazards.push({
+        id: `g_puz_hunt_l_${levelId}_${s}`,
+        x: pX + 46,
+        y: pY - 20,
+        w: 26,
+        h: 20,
+        dir: 'up',
+        kind: 'pop_spike',
+        hunterType: 'slow_hunter',
+        minX: pX + 8,
+        maxX: pX + 124,
+        triggerRadius: 72,
+        aiPersonality: 'hunter',
+        aiGroupId: `chain_${levelId}_${Math.floor(s / 2)}`,
+      });
+      hazards.push({
+        id: `g_puz_hunt_r_${levelId}_${s}`,
+        x: pX + 235,
+        y: pY - 20,
+        w: 26,
+        h: 20,
+        dir: 'up',
+        kind: 'pop_spike',
+        hunterType: levelId >= 28 ? 'adaptive_hunter' : 'fast_hunter',
+        minX: pX + 195,
+        maxX: pX + 312,
+        triggerRadius: 76,
+        aiPersonality: 'predictor',
+        aiGroupId: `chain_${levelId}_${Math.floor(s / 2)}`,
+      });
       cursorX = pX + 320;
       cursorY = pY;
     } else {
@@ -1144,12 +1580,15 @@ export function generateInfiniteLevel(
     }
   }
 
-  // Final Exit Gauntlet Module (Adapts Fake/Evade/Guardian Finale based on route preference!)
+  // Final Exit Gauntlet Module (Adapts Fake/Evade/Guardian Finale based on route preference & evolution!)
   const exitPadX = cursorX + 95;
   const exitPadY = clamp(cursorY, 320, baseFloorY);
-  const preferUpper = (profile?.upperRoutePreference ?? 0.5) > 0.62;
-  const hasFakeDoor = levelId % 3 === 0 || (habits?.routeHabit ?? false);
-  const hasEvadingDoor = !hasFakeDoor && levelId % 2 === 0;
+  const basePreferUpper = (profile?.upperRoutePreference ?? 0.5) > 0.62;
+  const preferUpper = directive?.routeFlip ? !basePreferUpper : basePreferUpper;
+  const hasFakeDoor =
+    directive?.forceFakeDoorFlip || levelId % 3 === 0 || (habits?.routeHabit ?? false);
+  const hasEvadingDoor =
+    !hasFakeDoor && (directive?.selectedVariation.id === 'fex_2_runner_door' || levelId % 2 === 0);
 
   platforms.push({
     id: `g_exit_pad_${levelId}`,
@@ -1178,6 +1617,9 @@ export function generateInfiniteLevel(
       h: 20,
       dir: 'up',
       kind: 'pop_spike',
+      hunterType: 'ambush_hunter',
+      minX: exitPadX + 115,
+      maxX: exitPadX + 225,
       activateOnTriggerId: `fake_exit_trap_${levelId}`,
       aiPersonality: 'guardian',
       aiGroupId: `exit_chain_${levelId}`,
@@ -1209,6 +1651,9 @@ export function generateInfiniteLevel(
       h: 20,
       dir: 'up',
       kind: 'pop_spike',
+      hunterType: 'stalker',
+      minX: exitPadX + 45,
+      maxX: exitPadX + 168,
       triggerRadius: 72,
       aiPersonality: 'hunter',
       aiGroupId: `exit_chain_${levelId}`,
@@ -1231,6 +1676,9 @@ export function generateInfiniteLevel(
       h: 20,
       dir: 'up',
       kind: 'pop_spike',
+      hunterType: 'fast_hunter',
+      minX: exitPadX + 35,
+      maxX: exitPadX + 168,
       activateOnTriggerId: `exit_amb_${levelId}`,
       aiPersonality: 'chaos',
       aiGroupId: `exit_chain_${levelId}`,
@@ -1249,7 +1697,7 @@ export function generateInfiniteLevel(
 
   const prefixName = BENGALI_PREFIXES[(levelId * 3 + Math.floor(rand() * 5)) % BENGALI_PREFIXES.length];
   const nounName = BENGALI_NOUNS[(levelId * 7 + Math.floor(rand() * 5)) % BENGALI_NOUNS.length];
-  const subtitle = BENGALI_SUBTITLES[levelId % BENGALI_SUBTITLES.length];
+  const subtitle = BENGALI_SUBTITLES[(levelId + (directive?.evolutionVersion ?? 0)) % BENGALI_SUBTITLES.length];
 
   const generated: LevelDef = {
     id: levelId,
@@ -1263,7 +1711,7 @@ export function generateInfiniteLevel(
     personality: personality.label,
     envEventsEnabled: levelId >= 21,
     idlePrankEnabled: levelId >= 24,
-    cameraZoomOnApproach: levelId % 4 === 0,
+    cameraZoomOnApproach: levelId % 4 === 0 || directive?.selectedVariation.id === 'ctl_2_zoom_warp',
     spawn,
     platforms,
     hazards,
@@ -1274,5 +1722,5 @@ export function generateInfiniteLevel(
     triggers,
   };
 
-  return validateAndRepairLevel(generated);
+  return applyEvolutionMutator(generated, directive, profile);
 }

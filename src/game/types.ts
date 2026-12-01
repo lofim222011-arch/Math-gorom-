@@ -12,6 +12,7 @@ export type GameScreen =
   | 'FINAL_VICTORY';
 
 export type TouchControlMode = 'auto' | 'on' | 'off';
+export type VoiceLanguageMode = 'auto' | 'bn' | 'en';
 
 export type GraphicsPreset = 'low' | 'medium' | 'high' | 'ultra';
 export type DetailLevel = 'low' | 'medium' | 'high';
@@ -31,6 +32,8 @@ export interface GameSettings {
   sfxEnabled: boolean;
   musicEnabled: boolean;
   voiceEnabled: boolean;
+  voiceLanguage: VoiceLanguageMode;
+  voiceVolume: number; // 0..1
   screenShake: boolean;
   touchControls: TouchControlMode;
   controlOpacity: number; // 0.35..1
@@ -84,11 +87,18 @@ export interface DifficultyTierInfo {
 
 export type TrapPersonality =
   | 'hunter'
+  | 'mimic'
+  | 'phantom'
   | 'predictor'
-  | 'intelligent_platform'
-  | 'deception'
   | 'guardian'
-  | 'chaos';
+  | 'chaos'
+  | 'boss'
+  | 'intelligent_platform'
+  | 'deception';
+
+export type IntelligenceStage = 1 | 2 | 3 | 4 | 5 | 6 | 7;
+
+export type PredictedNextAction = 'run_forward' | 'jump' | 'wait' | 'backtrack';
 
 export type TrapBrainState =
   | 'dormant'
@@ -119,6 +129,7 @@ export interface PlayerBehaviorProfile {
   jumpFrequencyPerSec: number;
   avgJumpIntervalSec: number;
   avgJumpDistancePx: number;
+  landingAccuracy: number; // 0..1 (1 = centered landings)
   runRatio: number;
   waitRatio: number;
   directionChangeRate: number;
@@ -134,16 +145,155 @@ export interface PlayerBehaviorProfile {
   lastAdaptationDecision: string;
 }
 
+export type PrankCategoryId =
+  | 'invisible_trap'
+  | 'fake_exit'
+  | 'disappearing_platform'
+  | 'moving_platform'
+  | 'false_checkpoint'
+  | 'environmental_transformation'
+  | 'fake_safe_zone'
+  | 'unexpected_route'
+  | 'gravity_puzzle'
+  | 'timing_deception'
+  | 'multi_stage_trap'
+  | 'fake_victory'
+  | 'illusion'
+  | 'character_control'
+  | 'ai_coordinated'
+  | 'hidden_alternate_route'
+  | 'unexpected_level_transition'
+  | 'reverse_expectation';
+
+export type PrankPresentationStyle =
+  | 'glitch_shift'
+  | 'fake_restart'
+  | 'character_mock'
+  | 'fake_victory_troll'
+  | 'mysterious_countdown'
+  | 'title_hijack'
+  | 'devil_card_flip'
+  | 'surprise_reveal';
+
+export type HabitCounterMode =
+  | 'early_jump'
+  | 'continuous_run'
+  | 'waiter'
+  | 'route_locked'
+  | 'memorizer'
+  | 'struggle_assist'
+  | 'balanced';
+
+export interface PrankVariation {
+  id: string;
+  categoryId: PrankCategoryId;
+  categoryBn: string;
+  titleBn: string;
+  subtitleTwistBn: string;
+  minEvolutionTier: number; // 1..4
+  presentationStyle: PrankPresentationStyle;
+  habitCounters: HabitCounterMode[];
+  preferredPersonality: TrapPersonality;
+  preferredModule: string;
+  mechanicNote: string;
+}
+
+export interface DeathHistoryEntry {
+  timestamp: number;
+  levelId: number;
+  x: number;
+  y: number;
+  reason: DeathReason;
+  trapId?: string;
+  trapKind?: string;
+  trapPersonality?: TrapPersonality;
+  envEvent?: string;
+  prankCategoryId: PrankCategoryId;
+  prankVariationId: string;
+  presentationStyle: PrankPresentationStyle;
+  routeBand: 'upper' | 'mid' | 'lower';
+  attemptCount: number;
+  levelTimeSec: number;
+  progressPct: number;
+  jumpCount: number;
+  avgSpeed: number;
+  avoidedTrapIds: string[];
+}
+
+export interface EvolutionDirective {
+  evolutionVersion: number;
+  evolutionScore: number; // 0..100
+  evolutionTier: number; // 1..5
+  attemptCount: number;
+  selectedVariation: PrankVariation;
+  presentationStyle: PrankPresentationStyle;
+  previousCategoryId?: PrankCategoryId;
+  counterMode: HabitCounterMode;
+  habitCounterStrategyBn: string;
+  routeFlip: boolean;
+  swapMemorizedZoneX: number | null;
+  evolvedTitleTwist?: string;
+  forceEnvWind?: number;
+  forceControlReverse?: boolean;
+  forceFakeDoorFlip?: boolean;
+  forceInvisibleSafeRoute?: boolean;
+  forceFakeCheckpointDecoy?: boolean;
+  forceTempSafeStagger?: boolean;
+  forceMultiStageTrigger?: boolean;
+  forceGravityTwist?: boolean;
+  forceIllusionFakeSpikes?: boolean;
+  softenDifficulty?: boolean;
+}
+
+export interface EvolutionDebugSummary {
+  evolutionScore: number;
+  evolutionTier: number;
+  attemptCount: number;
+  activeCategoryId: PrankCategoryId;
+  activeCategoryBn: string;
+  activeVariationId: string;
+  activeVariationTitle: string;
+  presentationStyle: PrankPresentationStyle;
+  counterMode: HabitCounterMode;
+  counterStrategyBn: string;
+  historyCount: number;
+  lastTrapId?: string;
+}
+
+export interface MemoryLayersStatus {
+  shortTermSamples: number;
+  levelTrapsActivated: number;
+  levelTrapsAvoided: number;
+  roundRetries: number;
+  longTermRounds: number;
+}
+
+export interface PredictionSummary {
+  nextAction: PredictedNextAction;
+  predictedX: number;
+  confidence: number; // 0..1
+}
+
 export interface AIDebugSnapshot {
   activeTrapPersonality: string;
   activeTrapState: string;
+  activeBehaviourBranch?: string;
+  intelligenceStage: IntelligenceStage;
+  intelligenceStageLabel: string;
   playerClassification: string;
   difficultyScore: number;
   adaptationDecision: string;
   coordinationStatus: string;
   habitSummary: string;
   networkSignalsCount: number;
+  prediction: PredictionSummary;
+  memoryStatus: MemoryLayersStatus;
+  recentDecisions: string[];
+  bossPhase?: number;
+  perfTickMs: number;
+  activeNodesCount: number;
   profile: PlayerBehaviorProfile;
+  evolution?: EvolutionDebugSummary;
 }
 
 export type PlatformKind =
@@ -202,6 +352,19 @@ export type HazardKind =
   | 'falling_spike'
   | 'boss_sweeper';
 
+export type UndergroundHunterType =
+  | 'slow_hunter'
+  | 'fast_hunter'
+  | 'stalker'
+  | 'ambush_hunter'
+  | 'adaptive_hunter';
+
+export type UndergroundHunterState =
+  | 'underground_idle'
+  | 'emerging'
+  | 'hunting'
+  | 'boundary_hold';
+
 export interface HazardDef {
   id: string;
   x: number;
@@ -221,6 +384,12 @@ export interface HazardDef {
   activateOnTriggerId?: string;
   aiPersonality?: TrapPersonality;
   aiGroupId?: string;
+  // Underground Hunter Territory & Tracking Config
+  hunterType?: UndergroundHunterType;
+  minX?: number;
+  maxX?: number;
+  trackSpeed?: number;
+  enableTracking?: boolean;
 }
 
 export interface DoorDef {
@@ -365,4 +534,12 @@ export interface DeathEventPayload {
   isNewTroll: boolean;
   secretsFound: number;
   aiAdaptationTag?: string;
+  prankCategoryId?: PrankCategoryId;
+  prankCategoryBn?: string;
+  prankVariationTitle?: string;
+  presentationStyle?: PrankPresentationStyle;
+  evolutionScore?: number;
+  evolutionTier?: number;
+  evolvedTitleOverride?: string;
+  counterStrategyNote?: string;
 }

@@ -1,19 +1,34 @@
 import type {
   AIDebugSnapshot,
   DeathReason,
+  IntelligenceStage,
+  MemoryLayersStatus,
   PlayerBehaviorProfile,
   PlayerPlaystyleClass,
+  PredictedNextAction,
+  PredictionSummary,
   TrapBrainState,
   TrapPersonality,
 } from './types';
 
 const BRAIN_STORAGE_KEY = 'matha_gorom_devil_brain_profile';
 
+export const INTELLIGENCE_STAGE_LABELS: Record<IntelligenceStage, string> = {
+  1: 'Stage 1 · প্রাথমিক সচেতনতা (Basic Awareness)',
+  2: 'Stage 2 · গতিবিধি ছন্দ (Pattern Recognition)',
+  3: 'Stage 3 · অভিযোজিত চ্যালেঞ্জ (Adaptive Selection)',
+  4: 'Stage 4 · ভবিষ্যদ্বাণী (Predictive Behaviour)',
+  5: 'Stage 5 · যৌথ সমন্বয় (Collective Coordination)',
+  6: 'Stage 6 · বহু-ধাপ চক্রান্ত (Multi-Stage Generation)',
+  7: 'Stage 7 · ডেভিল ইন্টেলিজেন্স X.2',
+};
+
 export const DEFAULT_BEHAVIOR_PROFILE: PlayerBehaviorProfile = {
   roundsAnalyzed: 0,
   jumpFrequencyPerSec: 0.45,
   avgJumpIntervalSec: 1.4,
   avgJumpDistancePx: 120,
+  landingAccuracy: 0.72,
   runRatio: 0.5,
   waitRatio: 0.15,
   directionChangeRate: 0.35,
@@ -35,6 +50,22 @@ export const DEFAULT_BEHAVIOR_PROFILE: PlayerBehaviorProfile = {
   lastAdaptationDecision: 'প্রাথমিক পর্যবেক্ষণ মোড চালু',
 };
 
+export interface TrapInternalMemory {
+  encounters: number;
+  avoidances: number;
+  deathsCaused: number;
+  lastObservedStyle: PlayerPlaystyleClass;
+  lastDecision: string;
+  lastDecisionTime: number;
+}
+
+export interface TrapUtilityPriorities {
+  intercept: number;
+  delay: number;
+  coordinate: number;
+  deceive: number;
+}
+
 export interface TrapNode {
   id: string;
   kind: string;
@@ -42,24 +73,49 @@ export interface TrapNode {
   y: number;
   w: number;
   h: number;
+  basePersonality: TrapPersonality;
   personality: TrapPersonality;
   state: TrapBrainState;
+  btBranch: string;
   groupId?: string;
   speedMultiplier: number;
   triggerRadiusBias: number;
   predictedTargetX: number;
+  predictionConfidence: number;
   coordinatedBy?: string;
   cooldownTimer: number;
   observedStyle?: PlayerPlaystyleClass;
+  priorities: TrapUtilityPriorities;
+  memory: TrapInternalMemory;
+  bossPhase?: number;
 }
 
+export type NetworkSignalEventType =
+  | 'observation'
+  | 'avoided'
+  | 'triggered'
+  | 'coordinate_puzzle'
+  | 'boss_phase';
+
 export interface NetworkSignal {
+  eventType: NetworkSignalEventType;
   fromTrapId: string;
+  fromPersonality: TrapPersonality;
   groupId?: string;
   x: number;
   observedStyle: PlayerPlaystyleClass;
+  predictedAction: PredictedNextAction;
   habitNote: string;
   timestamp: number;
+}
+
+interface ShortTermSample {
+  t: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  onGround: boolean;
 }
 
 export interface LiveTelemetryInput {
@@ -82,9 +138,52 @@ function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
+function defaultPrioritiesFor(p: TrapPersonality): TrapUtilityPriorities {
+  switch (p) {
+    case 'hunter':
+      return { intercept: 0.78, delay: 0.42, coordinate: 0.35, deceive: 0.25 };
+    case 'mimic':
+    case 'deception':
+      return { intercept: 0.3, delay: 0.55, coordinate: 0.4, deceive: 0.92 };
+    case 'phantom':
+      return { intercept: 0.55, delay: 0.76, coordinate: 0.35, deceive: 0.8 };
+    case 'predictor':
+      return { intercept: 0.92, delay: 0.3, coordinate: 0.55, deceive: 0.4 };
+    case 'guardian':
+      return { intercept: 0.52, delay: 0.48, coordinate: 0.95, deceive: 0.3 };
+    case 'boss':
+      return { intercept: 0.85, delay: 0.55, coordinate: 0.95, deceive: 0.7 };
+    case 'intelligent_platform':
+      return { intercept: 0.45, delay: 0.62, coordinate: 0.65, deceive: 0.6 };
+    case 'chaos':
+    default:
+      return { intercept: 0.64, delay: 0.64, coordinate: 0.52, deceive: 0.72 };
+  }
+}
+
+/**
+ * Devil Brain X.2 — Gameplay Trap & Boss Intelligence Network.
+ * Uses Behaviour Trees, FSM, Utility AI, Event-Driven Collective Bus,
+ * 4-Layer Memory, Probabilistic Movement Prediction & 7 Evolution Stages.
+ */
 class DevilBrainSystem {
+  // Layer 4: Long-Term Memory (persisted compactly across sessions/levels)
   private profile: PlayerBehaviorProfile;
   private profileVersion = 1;
+
+  // Layer 1: Short-Term Memory (bounded sliding window inside current challenge, decays > 4.5s)
+  private shortTermSamples: ShortTermSample[] = [];
+
+  // Layer 2: Level Memory (activated & avoided traps in current level)
+  private activatedTrapIds = new Set<string>();
+  private avoidedTrapIds = new Set<string>();
+  private successfulAvoidanceKinds: string[] = [];
+
+  // Layer 3: Round Memory (eliminations & retries in current level round)
+  private roundLevelId = 1;
+  private roundRetries = 0;
+  private roundEliminationSpots: Array<{ x: number; y: number; reason: DeathReason }> = [];
+  private failedTrapIdsInRound = new Set<string>();
 
   // Per-round live telemetry counters
   private roundSampleTimer = 0;
@@ -98,6 +197,7 @@ class DevilBrainSystem {
   private jumpTimes: number[] = [];
   private jumpStartX: number | null = null;
   private jumpDistances: number[] = [];
+  private landingAccuracySamples: number[] = [];
   private actionSequence: string[] = [];
   private lastActionCode = '';
   private lastHazardCueTime: number | null = null;
@@ -105,12 +205,22 @@ class DevilBrainSystem {
   private checkpointInteractions = 0;
   private checkpointSkips = 0;
 
-  // Active trap network for current level
+  // Probabilistic prediction snapshot
+  private currentPrediction: PredictionSummary = {
+    nextAction: 'run_forward',
+    predictedX: 120,
+    confidence: 0.45,
+  };
+
+  // Active trap network & Boss state
   private trapNodes = new Map<string, TrapNode>();
   private networkBus: NetworkSignal[] = [];
+  private recentDecisions: string[] = [];
   private activeFocusTrapId: string | null = null;
   private lastCoordStatus = 'নিষ্ক্রিয় (কোনো সিগন্যাল নেই)';
   private lastGlobalTriggerTime = -10;
+  private bossPhase = 1;
+  private lastTickMs = 0.1;
 
   constructor() {
     this.profile = this.loadProfile();
@@ -118,12 +228,18 @@ class DevilBrainSystem {
 
   private loadProfile(): PlayerBehaviorProfile {
     try {
+      if (typeof localStorage === 'undefined') {
+        return { ...DEFAULT_BEHAVIOR_PROFILE, habitFlags: { ...DEFAULT_BEHAVIOR_PROFILE.habitFlags } };
+      }
       const raw = localStorage.getItem(BRAIN_STORAGE_KEY);
-      if (!raw) return { ...DEFAULT_BEHAVIOR_PROFILE, habitFlags: { ...DEFAULT_BEHAVIOR_PROFILE.habitFlags } };
+      if (!raw) {
+        return { ...DEFAULT_BEHAVIOR_PROFILE, habitFlags: { ...DEFAULT_BEHAVIOR_PROFILE.habitFlags } };
+      }
       const parsed = JSON.parse(raw) as Partial<PlayerBehaviorProfile>;
       return {
         ...DEFAULT_BEHAVIOR_PROFILE,
         ...parsed,
+        landingAccuracy: clamp(parsed.landingAccuracy ?? DEFAULT_BEHAVIOR_PROFILE.landingAccuracy, 0.15, 0.99),
         habitFlags: {
           ...DEFAULT_BEHAVIOR_PROFILE.habitFlags,
           ...(parsed.habitFlags || {}),
@@ -139,9 +255,10 @@ class DevilBrainSystem {
 
   private saveProfile(): void {
     try {
+      if (typeof localStorage === 'undefined') return;
       localStorage.setItem(BRAIN_STORAGE_KEY, JSON.stringify(this.profile));
     } catch {
-      // Ignore storage quota / private mode restrictions
+      // Ignore storage restrictions
     }
   }
 
@@ -153,17 +270,59 @@ class DevilBrainSystem {
     return this.profileVersion;
   }
 
+  getIntelligenceStage(): IntelligenceStage {
+    const score =
+      this.profile.roundsAnalyzed * 4 +
+      this.profile.adaptiveDifficultyScore * 45 +
+      this.roundRetries * 6;
+    if (score >= 90) return 7;
+    if (score >= 72) return 6;
+    if (score >= 56) return 5;
+    if (score >= 42) return 4;
+    if (score >= 28) return 3;
+    if (score >= 16) return 2;
+    return 1;
+  }
+
+  getPrediction(): PredictionSummary {
+    return { ...this.currentPrediction };
+  }
+
+  getBossPhase(): number {
+    return this.bossPhase;
+  }
+
   resetProfile(): void {
     this.profile = {
       ...DEFAULT_BEHAVIOR_PROFILE,
       habitFlags: { ...DEFAULT_BEHAVIOR_PROFILE.habitFlags },
       recentFailedReasons: [],
     };
+    this.shortTermSamples = [];
+    this.activatedTrapIds.clear();
+    this.avoidedTrapIds.clear();
+    this.successfulAvoidanceKinds = [];
+    this.roundEliminationSpots = [];
+    this.roundRetries = 0;
+    this.failedTrapIdsInRound.clear();
+    this.recentDecisions = [];
+    this.bossPhase = 1;
     this.profileVersion += 1;
     this.saveProfile();
   }
 
-  beginLevelSession(): void {
+  beginLevelSession(levelId = this.roundLevelId): void {
+    if (levelId !== this.roundLevelId) {
+      this.roundLevelId = levelId;
+      this.roundRetries = 0;
+      this.roundEliminationSpots = [];
+      this.failedTrapIdsInRound.clear();
+    }
+
+    this.shortTermSamples = [];
+    this.activatedTrapIds.clear();
+    this.avoidedTrapIds.clear();
+    this.successfulAvoidanceKinds = [];
     this.roundSampleTimer = 0;
     this.strategyTimer = 0;
     this.sampleCount = 0;
@@ -175,6 +334,7 @@ class DevilBrainSystem {
     this.jumpTimes = [];
     this.jumpStartX = null;
     this.jumpDistances = [];
+    this.landingAccuracySamples = [];
     this.actionSequence = [];
     this.lastActionCode = '';
     this.lastHazardCueTime = null;
@@ -182,19 +342,48 @@ class DevilBrainSystem {
     this.checkpointInteractions = 0;
     this.checkpointSkips = 0;
     this.networkBus = [];
+    this.recentDecisions = [];
     this.activeFocusTrapId = null;
-    this.lastCoordStatus = 'ফাঁদ নেটওয়ার্ক পর্যবেক্ষণে...';
+    this.bossPhase = 1;
+    this.lastCoordStatus = 'ফাঁদ নেটওয়ার্ক X.2 পর্যবেক্ষণে...';
     this.lastGlobalTriggerTime = -10;
   }
 
-  registerTrap(node: Omit<TrapNode, 'state' | 'speedMultiplier' | 'triggerRadiusBias' | 'predictedTargetX' | 'cooldownTimer'>): TrapNode {
+  registerTrap(
+    node: Omit<
+      TrapNode,
+      | 'basePersonality'
+      | 'state'
+      | 'btBranch'
+      | 'speedMultiplier'
+      | 'triggerRadiusBias'
+      | 'predictedTargetX'
+      | 'predictionConfidence'
+      | 'cooldownTimer'
+      | 'priorities'
+      | 'memory'
+    >
+  ): TrapNode {
     const built: TrapNode = {
       ...node,
+      basePersonality: node.personality,
       state: 'dormant',
+      btBranch: 'BT:IdleWatch',
       speedMultiplier: 1,
       triggerRadiusBias: 0,
       predictedTargetX: node.x,
+      predictionConfidence: 0.45,
       cooldownTimer: 0,
+      priorities: defaultPrioritiesFor(node.personality),
+      memory: {
+        encounters: 0,
+        avoidances: 0,
+        deathsCaused: 0,
+        lastObservedStyle: this.profile.playstyle,
+        lastDecision: 'পর্যবেক্ষণ শুরু',
+        lastDecisionTime: 0,
+      },
+      bossPhase: node.personality === 'boss' ? this.bossPhase : undefined,
     };
     this.trapNodes.set(node.id, built);
     return built;
@@ -218,7 +407,7 @@ class DevilBrainSystem {
 
     if (this.lastHazardCueTime !== null) {
       const react = levelTime - this.lastHazardCueTime;
-      if (react > 0.05 && react < 2.0) {
+      if (react > 0.05 && react < 2.2) {
         this.reactionSamples.push(react);
         if (this.reactionSamples.length > 10) this.reactionSamples.shift();
       }
@@ -226,7 +415,7 @@ class DevilBrainSystem {
     }
   }
 
-  recordLanding(px: number): void {
+  recordLanding(px: number, platCenterX?: number, platWidth?: number): void {
     if (this.jumpStartX !== null) {
       const dist = Math.abs(px - this.jumpStartX);
       if (dist > 8 && dist < 320) {
@@ -234,6 +423,14 @@ class DevilBrainSystem {
         if (this.jumpDistances.length > 16) this.jumpDistances.shift();
       }
       this.jumpStartX = null;
+    }
+
+    if (platCenterX !== undefined && platWidth !== undefined && platWidth > 16) {
+      const playerCenter = px + 12;
+      const offsetRatio = Math.abs(playerCenter - platCenterX) / (platWidth / 2);
+      const accuracy = clamp(1 - offsetRatio * 0.75, 0.15, 1.0);
+      this.landingAccuracySamples.push(accuracy);
+      if (this.landingAccuracySamples.length > 16) this.landingAccuracySamples.shift();
     }
   }
 
@@ -249,7 +446,79 @@ class DevilBrainSystem {
     }
   }
 
-  recordDeath(reason: DeathReason, levelTime: number): string {
+  recordTrapAvoided(trapId: string, trapKind: string, elapsedTime: number): void {
+    if (this.avoidedTrapIds.has(trapId)) return;
+    this.avoidedTrapIds.add(trapId);
+    this.successfulAvoidanceKinds.push(trapKind);
+    if (this.successfulAvoidanceKinds.length > 12) this.successfulAvoidanceKinds.shift();
+
+    const node = this.trapNodes.get(trapId);
+    if (!node) return;
+    node.memory.avoidances += 1;
+    node.memory.lastObservedStyle = this.profile.playstyle;
+
+    // Personality evolution if a trap gets outplayed repeatedly
+    if (node.memory.avoidances >= 1 && this.getIntelligenceStage() >= 3) {
+      if (node.personality === 'hunter') {
+        node.personality = 'predictor';
+      } else if (node.personality === 'mimic' || node.personality === 'deception') {
+        node.personality = 'phantom';
+      } else if (node.personality === 'boss') {
+        this.bossPhase = Math.min(3, this.bossPhase + 1);
+        node.bossPhase = this.bossPhase;
+      }
+      node.priorities = defaultPrioritiesFor(node.personality);
+      node.memory.lastDecision = `এড়ানো হয়েছে → ${node.personality} ভূমিকায় বিবর্তন`;
+      this.logDecision(`#${trapId.slice(-5)}: এড়ানো হয়েছে → ${node.personality}`);
+    }
+
+    this.publishSignal({
+      eventType: 'avoided',
+      fromTrapId: node.id,
+      fromPersonality: node.personality,
+      groupId: node.groupId,
+      x: node.x,
+      observedStyle: this.profile.playstyle,
+      predictedAction: this.currentPrediction.nextAction,
+      habitNote: `প্লেয়ার ${trapKind} এড়িয়ে গেছে`,
+      timestamp: elapsedTime,
+    });
+  }
+
+  notifyBossPhase(phase: number, elapsedTime: number): void {
+    this.bossPhase = clamp(Math.round(phase), 1, 3);
+    for (const node of this.trapNodes.values()) {
+      if (node.personality === 'boss' || node.kind === 'boss_sweeper') {
+        node.bossPhase = this.bossPhase;
+        node.memory.lastDecision = `বস ফেজ ${this.bossPhase} · প্লেয়ার অভ্যাস বিশ্লেষণ`;
+      }
+    }
+    this.publishSignal({
+      eventType: 'boss_phase',
+      fromTrapId: 'boss_core',
+      fromPersonality: 'boss',
+      x: this.currentPrediction.predictedX,
+      observedStyle: this.profile.playstyle,
+      predictedAction: this.currentPrediction.nextAction,
+      habitNote: `বস ফেজ ${this.bossPhase} সমন্বয় চালু`,
+      timestamp: elapsedTime,
+    });
+    this.logDecision(`Boss AI → ফেজ ${this.bossPhase} সক্রিয় (${this.profile.playstyle})`);
+  }
+
+  recordDeath(reason: DeathReason, levelTime: number, x = 0, y = 0, trapId?: string): string {
+    this.roundRetries += 1;
+    this.roundEliminationSpots.push({ x: Math.round(x), y: Math.round(y), reason });
+    if (this.roundEliminationSpots.length > 12) this.roundEliminationSpots.shift();
+    if (trapId) {
+      this.failedTrapIdsInRound.add(trapId);
+      const node = this.trapNodes.get(trapId);
+      if (node) {
+        node.memory.deathsCaused += 1;
+        node.memory.lastDecision = `সফল অ্যাম্বুশ (${reason})`;
+      }
+    }
+
     this.profile.recentFailedReasons = [...this.profile.recentFailedReasons, reason].slice(-10);
     // Struggling protection: soften slightly after repeated fast deaths without removing challenge
     if (levelTime < 4.5) {
@@ -265,6 +534,7 @@ class DevilBrainSystem {
     this.profile.roundsAnalyzed += 1;
 
     if (completed) {
+      this.roundRetries = 0;
       this.profile.avgCompletionTimeSec = lerp(
         this.profile.avgCompletionTimeSec,
         clamp(levelTime, 5, 180),
@@ -302,15 +572,43 @@ class DevilBrainSystem {
     if (this.actionSequence.length > 14) this.actionSequence.shift();
   }
 
+  private logDecision(msg: string): void {
+    if (this.recentDecisions[this.recentDecisions.length - 1] === msg) return;
+    this.recentDecisions.push(msg);
+    if (this.recentDecisions.length > 8) this.recentDecisions.shift();
+  }
+
+  private publishSignal(sig: NetworkSignal): void {
+    this.networkBus.push(sig);
+    if (this.networkBus.length > 18) this.networkBus.shift();
+    this.lastCoordStatus = `${sig.fromPersonality.toUpperCase()} → ${sig.habitNote}`;
+  }
+
   /**
-   * Throttled strategic & behavior tick (runs every 0.15s–0.25s, never per-frame)
+   * Throttled strategic & behavior tick (4Hz telemetry, ~6.6Hz trap network).
+   * Never executes heavy per-frame logic.
    */
   tick(dt: number, input: LiveTelemetryInput): void {
-    // 1. Sample player movement at 4Hz (every 0.25s)
+    const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
+
+    // 1. Sample player movement at 4Hz (every 0.25s) into Layer 1 Short-Term Memory
     this.roundSampleTimer += dt;
     if (this.roundSampleTimer >= 0.25) {
       this.roundSampleTimer = 0;
       this.sampleCount += 1;
+
+      this.shortTermSamples.push({
+        t: input.elapsedTime,
+        x: input.px,
+        y: input.py,
+        vx: input.pvx,
+        vy: input.pvy,
+        onGround: input.onGround,
+      });
+      // Decay old short-term observations (> 4.5s or > 16 entries)
+      this.shortTermSamples = this.shortTermSamples
+        .filter((s) => input.elapsedTime - s.t <= 4.5)
+        .slice(-16);
 
       const absVx = Math.abs(input.pvx);
       if (absVx > 165) {
@@ -332,18 +630,78 @@ class DevilBrainSystem {
       }
       if (sign !== 0) this.lastMoveSign = sign;
 
+      this.currentPrediction = this.predictNextMovement(input);
+
       if (this.sampleCount % 4 === 0) {
         this.evaluateCurrentBehavior(Math.max(1, input.levelTime));
       }
     }
 
-    // 2. Strategic AI Trap Brain & Network Coordination tick (~6.6Hz)
+    // 2. Strategic AI Trap Brain, Behaviour Trees & Collective Bus (~6.6Hz)
     this.strategyTimer += dt;
     if (this.strategyTimer >= 0.15) {
       const stratDt = this.strategyTimer;
       this.strategyTimer = 0;
       this.updateTrapNetwork(stratDt, input);
     }
+
+    if (t0 > 0) {
+      const elapsedMs = performance.now() - t0;
+      this.lastTickMs = lerp(this.lastTickMs, elapsedMs, 0.25);
+    }
+  }
+
+  /**
+   * Probabilistic next-movement estimator (uses Short-Term Memory, jump cadence & momentum).
+   * Explicitly probabilistic (confidence 0.35..0.91), never assumes perfect omniscience.
+   */
+  private predictNextMovement(input: LiveTelemetryInput): PredictionSummary {
+    const playerCx = input.px + 12;
+    const avgVx =
+      this.shortTermSamples.length >= 2
+        ? this.shortTermSamples.reduce((s, a) => s + a.vx, 0) / this.shortTermSamples.length
+        : input.pvx;
+
+    // Probability scores across candidate next actions
+    let pRun = 0.28 + (Math.abs(avgVx) > 130 ? 0.32 : 0) + this.profile.runRatio * 0.2;
+    let pJump = 0.2 + this.profile.jumpFrequencyPerSec * 0.22;
+    let pWait = 0.14 + (Math.abs(input.pvx) < 18 && input.onGround ? 0.28 : 0) + this.profile.waitRatio * 0.18;
+    let pBack = 0.1 + this.profile.directionChangeRate * 0.2;
+
+    if (this.jumpTimes.length >= 2) {
+      const sinceLastJump = input.levelTime - this.jumpTimes[this.jumpTimes.length - 1];
+      if (Math.abs(sinceLastJump - this.profile.avgJumpIntervalSec) < 0.35 && input.onGround) {
+        pJump += 0.26;
+      }
+    }
+    if (!input.onGround) {
+      pJump *= 0.45;
+      pRun += 0.15;
+    }
+
+    const total = Math.max(0.01, pRun + pJump + pWait + pBack);
+    const probs: Array<{ action: PredictedNextAction; p: number }> = [
+      { action: 'run_forward', p: pRun / total },
+      { action: 'jump', p: pJump / total },
+      { action: 'wait', p: pWait / total },
+      { action: 'backtrack', p: pBack / total },
+    ];
+    probs.sort((a, b) => b.p - a.p);
+
+    const top = probs[0];
+    const leadSec = clamp(0.2 + Math.abs(avgVx) / 1350, 0.18, 0.42);
+    const predictedX =
+      top.action === 'wait'
+        ? playerCx
+        : top.action === 'backtrack'
+          ? playerCx - Math.sign(avgVx || input.facing) * 65
+          : playerCx + avgVx * leadSec + (top.action === 'jump' ? input.facing * 26 : 0);
+
+    return {
+      nextAction: top.action,
+      predictedX: Math.round(predictedX),
+      confidence: clamp(0.35 + (top.p - 0.25) * 1.05, 0.35, 0.91),
+    };
   }
 
   private evaluateCurrentBehavior(levelDuration: number): void {
@@ -374,6 +732,11 @@ class DevilBrainSystem {
         ? this.jumpDistances.reduce((a, b) => a + b, 0) / this.jumpDistances.length
         : this.profile.avgJumpDistancePx;
 
+    const avgLandAcc =
+      this.landingAccuracySamples.length > 0
+        ? this.landingAccuracySamples.reduce((a, b) => a + b, 0) / this.landingAccuracySamples.length
+        : this.profile.landingAccuracy;
+
     const avgReact =
       this.reactionSamples.length > 0
         ? this.reactionSamples.reduce((a, b) => a + b, 0) / this.reactionSamples.length
@@ -389,7 +752,7 @@ class DevilBrainSystem {
       if (tail2 === prev2 && prev2 === prev2b) repeatedPattern = true;
     }
 
-    // Exponential moving average into persistent cross-round memory
+    // Exponential moving average into Layer 4 Long-Term Memory (bounded decay)
     const alpha = 0.28;
     this.profile.runRatio = lerp(this.profile.runRatio, curRunRatio, alpha);
     this.profile.waitRatio = lerp(this.profile.waitRatio, curWaitRatio, alpha);
@@ -397,6 +760,7 @@ class DevilBrainSystem {
     this.profile.jumpFrequencyPerSec = lerp(this.profile.jumpFrequencyPerSec, curJumpFreq, alpha);
     this.profile.avgJumpIntervalSec = lerp(this.profile.avgJumpIntervalSec, avgJumpInterval, alpha);
     this.profile.avgJumpDistancePx = lerp(this.profile.avgJumpDistancePx, avgJumpDist, alpha);
+    this.profile.landingAccuracy = lerp(this.profile.landingAccuracy, avgLandAcc, alpha);
     this.profile.directionChangeRate = lerp(this.profile.directionChangeRate, curDirRate, alpha);
     this.profile.avgReactionTimeSec = lerp(this.profile.avgReactionTimeSec, avgReact, alpha);
 
@@ -414,7 +778,6 @@ class DevilBrainSystem {
     };
     this.profile.habitFlags = flags;
 
-    // Classify dominant playstyle
     let playstyle: PlayerPlaystyleClass = 'balanced';
     if (flags.predictablePattern) playstyle = 'pattern_locked';
     else if (flags.runningHabit && !flags.waitingHabit) playstyle = 'sprinter';
@@ -423,7 +786,6 @@ class DevilBrainSystem {
     this.profile.playstyle = playstyle;
     this.profile.recentPatternSignature = seq.slice(-6) || playstyle;
 
-    // Human-readable adaptation decision
     if (flags.predictablePattern) {
       this.profile.lastAdaptationDecision = 'পুনরাবৃত্ত ছন্দ ধরা পড়েছে → মিশ্র টাইমিং ও ছাদ-ফাঁদ সক্রিয়';
     } else if (flags.runningHabit) {
@@ -442,6 +804,8 @@ class DevilBrainSystem {
   private updateTrapNetwork(dt: number, input: LiveTelemetryInput): void {
     const playerCx = input.px + 12;
     const style = this.profile.playstyle;
+    const stage = this.getIntelligenceStage();
+    const pred = this.currentPrediction;
 
     // Prune stale network signals (> 6s old)
     this.networkBus = this.networkBus.filter((s) => input.elapsedTime - s.timestamp < 6.0);
@@ -455,12 +819,11 @@ class DevilBrainSystem {
       }
 
       const trapCx = node.x + node.w / 2;
-      const dx = trapCx - playerCx;
-      const dist = Math.abs(dx);
+      const dist = Math.abs(trapCx - playerCx);
 
-      // Only run full AI state transitions for nearby active-region traps (< 540px)
       if (dist > 540) {
         node.state = 'dormant';
+        node.btBranch = 'BT:DormantSleep';
         continue;
       }
 
@@ -469,85 +832,148 @@ class DevilBrainSystem {
         closestNode = node;
       }
 
-      // Check incoming trap-to-trap coordination signals
-      const inboundSignal = this.networkBus.find(
-        (sig) =>
-          sig.fromTrapId !== node.id &&
-          ((node.groupId && sig.groupId === node.groupId) || (node.x > sig.x + 60 && node.x - sig.x < 460))
-      );
+      // Check incoming trap-to-trap coordination signals (unlocked progressively by stage)
+      const inboundSignal =
+        stage >= 3
+          ? this.networkBus.find(
+              (sig) =>
+                sig.fromTrapId !== node.id &&
+                ((node.groupId && sig.groupId === node.groupId) ||
+                  (node.x > sig.x + 55 && node.x - sig.x < 480))
+            )
+          : undefined;
 
-      // Finite-State Machine per Trap Personality (always capped inside fairness bounds!)
-      const leadSeconds = clamp(0.18 + Math.abs(input.pvx) / 1400, 0.18, 0.36);
-      node.predictedTargetX = playerCx + input.pvx * leadSeconds;
+      node.predictedTargetX = pred.predictedX;
+      node.predictionConfidence = pred.confidence;
+      if (dist < 220) {
+        node.memory.encounters = Math.max(node.memory.encounters, 1);
+      }
 
+      // Evaluate Utility AI + Personality-specific Behaviour Tree (strictly within fairness bounds)
       switch (node.personality) {
         case 'hunter': {
-          // Adjusts trigger sensitivity based on player rush vs hesitation, never unfair
-          if (style === 'sprinter') {
-            node.triggerRadiusBias = 16;
-            node.speedMultiplier = 1.15;
-          } else if (style === 'hesitant') {
-            // Waits slightly longer before snapping so bait-stepping doesn't trick it immediately
+          // Patient and movement-aware: refuses easy baiting from hesitant players
+          if (style === 'sprinter' || pred.nextAction === 'run_forward') {
+            node.triggerRadiusBias = 15;
+            node.speedMultiplier = 1.14;
+            node.btBranch = 'BT:HunterChaseSprint';
+          } else if (style === 'hesitant' || pred.nextAction === 'wait') {
             node.triggerRadiusBias = -12;
             node.speedMultiplier = 0.96;
+            node.btBranch = 'BT:HunterPatientAmbush';
           } else {
             node.triggerRadiusBias = 4;
-            node.speedMultiplier = 1.05;
+            node.speedMultiplier = 1.04;
+            node.btBranch = 'BT:HunterStalk';
           }
           node.state = dist < 135 ? 'primed' : 'observing';
           break;
         }
-        case 'predictor': {
-          // Uses predicted landing/trajectory position
-          const predDist = Math.abs(trapCx - node.predictedTargetX);
-          node.state = predDist < 120 ? 'predicting' : 'observing';
-          node.triggerRadiusBias = style === 'hopper' || style === 'sprinter' ? 14 : 0;
-          node.speedMultiplier = clamp(1 + this.profile.adaptiveDifficultyScore * 0.22, 0.95, 1.24);
-          break;
-        }
-        case 'intelligent_platform': {
-          // Adapts moving/rotating/phasing tempo smoothly (within 0.85x..1.25x fairness bounds)
-          if (style === 'sprinter') {
-            node.speedMultiplier = 1.18;
-          } else if (style === 'hesitant') {
-            node.speedMultiplier = 0.9;
-          } else {
-            node.speedMultiplier = 1.05;
-          }
-          node.state = dist < 210 ? 'executing' : 'observing';
-          break;
-        }
+
+        case 'mimic':
         case 'deception': {
-          node.triggerRadiusBias = 0;
+          // Deceptive environmental presentation: waits calmly until commitment
+          node.triggerRadiusBias = style === 'pattern_locked' ? 6 : 0;
           node.speedMultiplier = 1.0;
+          node.btBranch =
+            this.profile.checkpointTrustScore > 0.65
+              ? 'BT:MimicTrustBait'
+              : 'BT:MimicCounterSkeptic';
           node.state = dist < 165 ? 'primed' : 'observing';
           break;
         }
+
+        case 'phantom': {
+          // Unpredictable appearance/disappearance cadence modulated by stage
+          const phaseWave = Math.sin(input.elapsedTime * 2.1 + node.x * 0.015);
+          node.triggerRadiusBias = phaseWave > 0.2 ? 12 : -8;
+          node.speedMultiplier = clamp(1.0 + phaseWave * 0.14, 0.88, 1.18);
+          node.btBranch = 'BT:PhantomPhaseShift';
+          node.state = dist < 170 ? 'predicting' : 'observing';
+          break;
+        }
+
+        case 'predictor': {
+          // Stage 4+ unlocks full probabilistic landing/trajectory intercept
+          const predDist = Math.abs(trapCx - pred.predictedX);
+          const usesPrediction = stage >= 4 && pred.confidence >= 0.5;
+          node.state = (usesPrediction ? predDist < 125 : dist < 120) ? 'predicting' : 'observing';
+          node.triggerRadiusBias =
+            pred.nextAction === 'jump' || style === 'hopper' ? 14 : 2;
+          node.speedMultiplier = clamp(1 + this.profile.adaptiveDifficultyScore * 0.22, 0.94, 1.24);
+          node.btBranch = usesPrediction ? 'BT:PredictorTrajectoryLock' : 'BT:PredictorObserve';
+          break;
+        }
+
         case 'guardian': {
-          if (inboundSignal) {
+          // Coordinates closely with nearby traps on the event bus
+          if (inboundSignal && stage >= 3) {
             node.state = 'coordinating';
             node.coordinatedBy = inboundSignal.fromTrapId;
             node.observedStyle = inboundSignal.observedStyle;
-            // Complementary response to previous trap's observation!
-            if (inboundSignal.observedStyle === 'sprinter') {
+            node.btBranch =
+              inboundSignal.eventType === 'avoided'
+                ? 'BT:GuardianFallbackRelay'
+                : 'BT:GuardianCoordinatePinch';
+
+            if (inboundSignal.observedStyle === 'sprinter' || inboundSignal.predictedAction === 'run_forward') {
               node.speedMultiplier = 1.18;
               node.triggerRadiusBias = 12;
-            } else if (inboundSignal.observedStyle === 'hopper') {
+            } else if (inboundSignal.observedStyle === 'hopper' || inboundSignal.predictedAction === 'jump') {
               node.speedMultiplier = 1.08;
               node.triggerRadiusBias = 8;
             } else {
               node.speedMultiplier = 0.95;
             }
+            node.memory.lastDecision = `${inboundSignal.fromTrapId.slice(-5)} এর সাথে সমন্বয়`;
           } else {
-            node.state = dist < 180 ? 'observing' : 'dormant';
+            node.state = dist < 185 ? 'observing' : 'dormant';
+            node.btBranch = 'BT:GuardianPerimeterWatch';
           }
           break;
         }
+
+        case 'intelligent_platform': {
+          if (style === 'sprinter') {
+            node.speedMultiplier = 1.18;
+            node.btBranch = 'BT:SmartBridgeCounterRush';
+          } else if (style === 'hesitant') {
+            node.speedMultiplier = 0.9;
+            node.btBranch = 'BT:SmartBridgePaceShift';
+          } else {
+            node.speedMultiplier = 1.05;
+            node.btBranch = 'BT:SmartBridgeRhythm';
+          }
+          node.state = dist < 215 ? 'executing' : 'observing';
+          break;
+        }
+
+        case 'boss': {
+          // Multi-phase platforming puzzle boss adapting to player tactics
+          const phaseFactor = 1 + (this.bossPhase - 1) * 0.08;
+          const antiHabitBias =
+            this.profile.habitFlags.jumpHabit && pred.nextAction === 'jump'
+              ? 14
+              : this.profile.habitFlags.runningHabit
+                ? 10
+                : 4;
+          node.bossPhase = this.bossPhase;
+          node.triggerRadiusBias = antiHabitBias;
+          node.speedMultiplier = clamp(
+            phaseFactor * (0.98 + this.profile.adaptiveDifficultyScore * 0.14),
+            0.94,
+            1.24
+          );
+          node.state = inboundSignal || dist < 240 ? 'coordinating' : 'predicting';
+          node.btBranch = `BT:BossPhase${this.bossPhase}Puzzle`;
+          break;
+        }
+
         case 'chaos': {
-          // Deterministic bounded variation scaled safely
           const wave = Math.sin(input.elapsedTime * 1.9 + node.x * 0.02);
           node.speedMultiplier = clamp(1.0 + wave * 0.16, 0.85, 1.24);
           node.state = dist < 190 ? 'executing' : 'observing';
+          node.btBranch = stage >= 6 ? 'BT:ChaosMultiStageMix' : 'BT:ChaosBoundedShift';
           break;
         }
       }
@@ -557,34 +983,49 @@ class DevilBrainSystem {
   }
 
   /**
-   * Called when a trap activates/erupts so it can stagger simultaneous activations
-   * and share player observations with downstream traps.
+   * Event-driven trap activation: staggers simultaneous lockouts and shares observation
+   * signals to downstream traps for collective puzzle coordination.
    */
   notifyTrapTriggered(trapId: string, elapsedTime: number): boolean {
     const node = this.trapNodes.get(trapId);
-    // Fairness guard: prevent simultaneous lockouts in < 0.06s unless explicitly linked
+    // Fairness guard: prevent simultaneous lockouts in < 0.05s unless guardian relay
     if (elapsedTime - this.lastGlobalTriggerTime < 0.05 && node?.personality !== 'guardian') {
       return false;
     }
     this.lastGlobalTriggerTime = elapsedTime;
+    this.activatedTrapIds.add(trapId);
 
     if (!node) return true;
     node.state = 'executing';
     node.cooldownTimer = 1.4;
+    node.memory.encounters += 1;
+    node.memory.lastDecision = `সক্রিয় (${node.btBranch})`;
+    node.memory.lastDecisionTime = elapsedTime;
 
-    const signal: NetworkSignal = {
+    this.publishSignal({
+      eventType: 'triggered',
       fromTrapId: node.id,
+      fromPersonality: node.personality,
       groupId: node.groupId,
       x: node.x,
       observedStyle: this.profile.playstyle,
+      predictedAction: this.currentPrediction.nextAction,
       habitNote: this.profile.lastAdaptationDecision,
       timestamp: elapsedTime,
-    };
-    this.networkBus.push(signal);
-    if (this.networkBus.length > 16) this.networkBus.shift();
+    });
 
-    this.lastCoordStatus = `ফাঁদ #${node.id.slice(-6)} → পরবর্তী ফাঁদে সিগন্যাল পাঠিয়েছে (${this.profile.playstyle})`;
+    this.logDecision(`#${node.id.slice(-5)} (${node.personality}) → ${node.btBranch}`);
     return true;
+  }
+
+  getMemoryLayersStatus(): MemoryLayersStatus {
+    return {
+      shortTermSamples: this.shortTermSamples.length,
+      levelTrapsActivated: this.activatedTrapIds.size,
+      levelTrapsAvoided: this.avoidedTrapIds.size,
+      roundRetries: this.roundRetries,
+      longTermRounds: this.profile.roundsAnalyzed,
+    };
   }
 
   getDebugSnapshot(): AIDebugSnapshot {
@@ -597,15 +1038,30 @@ class DevilBrainSystem {
     if (f.routeHabit) activeHabits.push('নির্দিষ্ট রুট');
     if (f.predictablePattern) activeHabits.push('পুনরাবৃত্ত ছন্দ');
 
+    const stage = this.getIntelligenceStage();
+    let activeNodesCount = 0;
+    for (const n of this.trapNodes.values()) {
+      if (n.state !== 'dormant') activeNodesCount += 1;
+    }
+
     return {
       activeTrapPersonality: focus ? focus.personality : 'observing_network',
       activeTrapState: focus ? focus.state : 'dormant',
+      activeBehaviourBranch: focus?.btBranch ?? 'BT:NetworkScan',
+      intelligenceStage: stage,
+      intelligenceStageLabel: INTELLIGENCE_STAGE_LABELS[stage],
       playerClassification: this.profile.playstyle,
       difficultyScore: this.profile.adaptiveDifficultyScore,
       adaptationDecision: this.profile.lastAdaptationDecision,
       coordinationStatus: this.lastCoordStatus,
       habitSummary: activeHabits.length > 0 ? activeHabits.join(' · ') : 'কোনো নির্দিষ্ট অভ্যাস নেই',
       networkSignalsCount: this.networkBus.length,
+      prediction: this.getPrediction(),
+      memoryStatus: this.getMemoryLayersStatus(),
+      recentDecisions: [...this.recentDecisions],
+      bossPhase: this.bossPhase,
+      perfTickMs: Number(this.lastTickMs.toFixed(3)),
+      activeNodesCount,
       profile: { ...this.profile, habitFlags: { ...this.profile.habitFlags } },
     };
   }

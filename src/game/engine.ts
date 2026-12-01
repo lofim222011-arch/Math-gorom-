@@ -1,7 +1,8 @@
 import { type CharacterAnimState } from './character';
 import { soundEngine } from './audio';
 import { devilBrain } from './devilBrain';
-import { getLevel } from './levels';
+import { devilEvolution } from './devilEvolution';
+import { getEvolvedLevelFromCheckpoint, getLevel } from './levels';
 import {
   renderGameFrame,
   VIEWPORT_HEIGHT,
@@ -18,6 +19,7 @@ import {
   type WorldTheme,
 } from './themes';
 import { trollDeck } from './trollMessages';
+import { computeHunterTerritory, stepUndergroundHunter } from './undergroundHunter';
 import type {
   AIDebugSnapshot,
   CheckpointDef,
@@ -34,6 +36,7 @@ import type {
   TrapPersonality,
   TriggerZoneDef,
   TrollButtonDef,
+  UndergroundHunterState,
 } from './types';
 
 interface RuntimePlatform extends PlatformDef {
@@ -77,6 +80,10 @@ interface RuntimeHazard extends HazardDef {
   revealFlash: number;
   chunkMin: number;
   chunkMax: number;
+  enableTracking: boolean;
+  emergeTimer: number;
+  hunterState: UndergroundHunterState;
+  scrapeCooldown: number;
   aiState?: TrapBrainState;
 }
 
@@ -205,6 +212,10 @@ export class GameEngine {
   private nextAmbientEnvTime = 11;
 
   private jumpLocationsX: number[] = [];
+  private jumpCountThisAttempt = 0;
+  private speedSampleSum = 0;
+  private speedSampleCount = 0;
+  private avoidedTrapIds = new Set<string>();
   private triggeredZoneIds = new Set<string>();
   private zoneWaitTimers = new Map<string, number>();
   private idleTimer = 0;
@@ -383,6 +394,7 @@ export class GameEngine {
     this.levelTransitionAlpha = 0.9;
     this.chromaticTimer = 0.45;
     this.resetWorldEntities();
+    devilBrain.notifyBossPhase(2, this.elapsedTime);
     soundEngine.setThemeBaseHz(this.getCurrentTheme().musicBaseHz);
     this.frozenForDeath = false;
     this.showTaunt('আসল ফাইনাল চ্যালেঞ্জ শুরু! 😈', 2.8);
@@ -391,17 +403,29 @@ export class GameEngine {
   }
 
   respawnAtCheckpoint(): void {
+    if (this.checkpointActive && !this.isPhase2) {
+      this.currentLevel = getEvolvedLevelFromCheckpoint(this.currentLevel, this.activeSpawn);
+    } else {
+      const evolved = getLevel(this.currentLevel.id);
+      this.currentLevel = evolved;
+      if (!this.isPhase2) {
+        this.activeSpawn = { ...evolved.spawn };
+      }
+    }
     this.resetWorldEntities();
+    soundEngine.setThemeBaseHz(this.getCurrentTheme().musicBaseHz);
     this.frozenForDeath = false;
     this.levelTransitionAlpha = 0.28;
     this.pushHud(true);
   }
 
   restartLevelFull(): void {
+    const evolved = getLevel(this.currentLevel.id);
+    this.currentLevel = evolved;
     this.isPhase2 = false;
     this.levelTime = 0;
     this.secretsFound = 0;
-    this.activeSpawn = { ...this.currentLevel.spawn };
+    this.activeSpawn = { ...evolved.spawn };
     this.checkpointActive = false;
     this.levelTransitionAlpha = 0.45;
     this.resetWorldEntities();
@@ -475,6 +499,10 @@ export class GameEngine {
     this.nextAmbientEnvTime = 12;
 
     this.jumpLocationsX = [];
+    this.jumpCountThisAttempt = 0;
+    this.speedSampleSum = 0;
+    this.speedSampleCount = 0;
+    this.avoidedTrapIds.clear();
     this.triggeredZoneIds.clear();
     this.zoneWaitTimers.clear();
     this.idleTimer = 0;
@@ -527,11 +555,33 @@ export class GameEngine {
       };
     });
 
+    this.doors = src.doors.map((d) => ({
+      ...d,
+      origX: d.x,
+      origY: d.y,
+      evadeCount: 0,
+      isOpen: !d.requiresSwitchId,
+    }));
+
     this.hazards = src.hazards.map((h) => {
-      const spanMinX = Math.min(h.x, h.x + (h.moveRangeX ?? 0));
-      const spanMaxX = Math.max(h.x + h.w, h.x + h.w + (h.moveRangeX ?? 0));
+      const territory = computeHunterTerritory(
+        h,
+        this.platforms,
+        this.activeSpawn,
+        this.doors,
+        this.currentLevel.id
+      );
+      const spanMinX = Math.min(h.x, h.x + (h.moveRangeX ?? 0), territory.minX);
+      const spanMaxX = Math.max(h.x + h.w, h.x + h.w + (h.moveRangeX ?? 0), territory.maxX);
       return {
         ...h,
+        hunterType: territory.hunterType,
+        minX: territory.minX,
+        maxX: territory.maxX,
+        enableTracking: territory.enabled,
+        emergeTimer: 0,
+        hunterState: h.kind === 'pop_spike' ? 'underground_idle' : 'hunting',
+        scrapeCooldown: 0,
         origX: h.x,
         origY: h.y,
         vx: 0,
@@ -548,14 +598,6 @@ export class GameEngine {
       };
     });
 
-    this.doors = src.doors.map((d) => ({
-      ...d,
-      origX: d.x,
-      origY: d.y,
-      evadeCount: 0,
-      isOpen: !d.requiresSwitchId,
-    }));
-
     this.checkpoints = (this.isPhase2 ? [] : this.currentLevel.checkpoints ?? []).map((c) => ({
       ...c,
       triggered: false,
@@ -568,24 +610,27 @@ export class GameEngine {
     }));
     this.triggers = src.triggers ? [...src.triggers] : [];
 
-    // Register autonomous trap AI network
+    // Register autonomous trap AI network (Devil Brain X.2)
     devilBrain.clearTraps();
-    devilBrain.beginLevelSession();
+    devilBrain.beginLevelSession(this.currentLevel.id);
 
     for (const p of this.platforms) {
       if (
         p.kind === 'moving' ||
         p.kind === 'rotating' ||
         p.kind === 'temp_safe' ||
+        p.kind === 'teleport' ||
         p.kind === 'crumble' ||
         p.kind === 'hidden_hole' ||
         p.kind === 'falling_trap'
       ) {
         const personality: TrapPersonality =
           p.aiPersonality ??
-          (p.kind === 'moving' || p.kind === 'rotating' || p.kind === 'temp_safe'
-            ? 'intelligent_platform'
-            : 'deception');
+          (p.kind === 'teleport' || p.kind === 'temp_safe'
+            ? 'phantom'
+            : p.kind === 'moving' || p.kind === 'rotating'
+              ? 'intelligent_platform'
+              : 'mimic');
         p.aiPersonality = personality;
         devilBrain.registerTrap({
           id: p.id,
@@ -605,14 +650,16 @@ export class GameEngine {
       const personality: TrapPersonality =
         h.aiPersonality ??
         (h.kind === 'boss_sweeper'
-          ? 'chaos'
+          ? 'boss'
           : h.kind === 'moving_spike'
             ? 'guardian'
             : h.kind === 'falling_spike'
               ? 'predictor'
-              : h.kind === 'pop_spike' || h.stealth
-                ? 'hunter'
-                : 'guardian');
+              : h.stealth
+                ? 'phantom'
+                : h.kind === 'pop_spike'
+                  ? 'hunter'
+                  : 'guardian');
       h.aiPersonality = personality;
       devilBrain.registerTrap({
         id: h.id,
@@ -624,6 +671,9 @@ export class GameEngine {
         personality,
         groupId: h.aiGroupId,
       });
+    }
+    if (this.isPhase2) {
+      devilBrain.notifyBossPhase(2, this.elapsedTime);
     }
   }
 
@@ -728,7 +778,12 @@ export class GameEngine {
     return Math.round(clamp(((this.px - this.currentLevel.spawn.x) / span) * 100, 0, 100));
   }
 
-  private triggerDeath(reason: DeathReason, isNewTroll = true): void {
+  private triggerDeath(
+    reason: DeathReason,
+    isNewTroll = true,
+    trapId?: string,
+    trapKind?: string
+  ): void {
     if (this.frozenForDeath) return;
     this.frozenForDeath = true;
     this.deathAnimTimer = 0;
@@ -748,8 +803,34 @@ export class GameEngine {
     this.spawnParticles(cx, cy, '#9d4edd', 14, 170, 'smoke');
     soundEngine.playDeath();
 
-    const adaptationDecision = devilBrain.recordDeath(reason, this.levelTime);
+    const progressPct = this.computeProgressPct();
+    const adaptationDecision = devilBrain.recordDeath(
+      reason,
+      this.levelTime,
+      this.px,
+      this.py,
+      trapId
+    );
     const profile = devilBrain.getProfile();
+    const avgSpeed =
+      this.speedSampleCount > 0 ? this.speedSampleSum / this.speedSampleCount : Math.abs(this.pvx);
+
+    const evolutionDirective = devilEvolution.recordElimination({
+      levelId: this.currentLevel.id,
+      x: this.px,
+      y: this.py,
+      worldHeight: this.worldHeight,
+      reason,
+      trapId,
+      trapKind,
+      levelTimeSec: this.levelTime,
+      progressPct,
+      jumpCount: this.jumpCountThisAttempt,
+      avgSpeed,
+      avoidedTrapIds: Array.from(this.avoidedTrapIds),
+      profile,
+    });
+
     const aiHabitDetected =
       profile.habitFlags.jumpHabit ||
       profile.habitFlags.runningHabit ||
@@ -765,9 +846,12 @@ export class GameEngine {
       deathsThisLevel: this.deathsThisLevel,
       timeTakenSec: this.levelTime,
       difficultyNameBn: tier.nameBn,
-      progressPct: this.computeProgressPct(),
+      progressPct,
       aiHabitDetected,
       aiDecision: adaptationDecision,
+      prankCategoryId: evolutionDirective.selectedVariation.categoryId,
+      prankVariationTitle: evolutionDirective.selectedVariation.titleBn,
+      evolutionScore: evolutionDirective.evolutionScore,
     });
 
     soundEngine.speakTroll(trollMessage);
@@ -778,6 +862,14 @@ export class GameEngine {
       isNewTroll,
       secretsFound: this.secretsFound,
       aiAdaptationTag: aiHabitDetected ? adaptationDecision : undefined,
+      prankCategoryId: evolutionDirective.selectedVariation.categoryId,
+      prankCategoryBn: evolutionDirective.selectedVariation.categoryBn,
+      prankVariationTitle: evolutionDirective.selectedVariation.titleBn,
+      presentationStyle: evolutionDirective.presentationStyle,
+      evolutionScore: evolutionDirective.evolutionScore,
+      evolutionTier: evolutionDirective.evolutionTier,
+      evolvedTitleOverride: evolutionDirective.evolvedTitleTwist,
+      counterStrategyNote: evolutionDirective.habitCounterStrategyBn,
     });
   }
 
@@ -1081,7 +1173,7 @@ export class GameEngine {
           plat.fallVy += 920 * dt;
           plat.y += plat.fallVy * dt;
           if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, plat.x, plat.y, plat.w, plat.h)) {
-            this.triggerDeath('falling_trap');
+            this.triggerDeath('falling_trap', true, plat.id, plat.kind);
             return;
           }
         }
@@ -1160,6 +1252,7 @@ export class GameEngine {
       this.jumpBufferTimer = 0;
       this.scaleX = 0.78;
       this.scaleY = 1.24;
+      this.jumpCountThisAttempt += 1;
       soundEngine.playJump();
       devilBrain.recordJump(this.px, this.levelTime);
       this.spawnParticles(
@@ -1210,7 +1303,7 @@ export class GameEngine {
       this.idleAnvil.vy += 1100 * dt;
       this.idleAnvil.y += this.idleAnvil.vy * dt;
       if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, this.idleAnvil.x, this.idleAnvil.y, 32, 26)) {
-        this.triggerDeath('idle_anvil');
+        this.triggerDeath('idle_anvil', true, 'idle_anvil', 'idle_anvil');
         return;
       }
       if (this.idleAnvil.y > this.worldHeight + 40) {
@@ -1300,7 +1393,7 @@ export class GameEngine {
             this.scaleY = 0.78;
             this.landAnimTimer = 0.13;
             soundEngine.playLand();
-            devilBrain.recordLanding(this.px);
+            devilBrain.recordLanding(this.px, plat.x + plat.w / 2, plat.w);
             this.spawnParticles(this.px + PLAYER_W / 2, this.py + PLAYER_H, '#a1a1aa', 5, 60, 'smoke');
           }
           if (plat.kind === 'moving' || plat.kind === 'rotating') {
@@ -1364,9 +1457,13 @@ export class GameEngine {
     this.trail.push({ x: this.px + PLAYER_W / 2, y: this.py + PLAYER_H / 2 });
     if (this.trail.length > 9) this.trail.shift();
 
+    // Track pre-death speed for evolution telemetry
+    this.speedSampleSum += Math.abs(this.pvx);
+    this.speedSampleCount += 1;
+
     // Pit / ceiling out-of-bounds death
     if (this.py > this.worldHeight + 45 || this.py < -80) {
-      this.triggerDeath('pit', false);
+      this.triggerDeath('pit', false, 'pit_fall', 'pit');
       return;
     }
 
@@ -1547,22 +1644,76 @@ export class GameEngine {
           if (devilBrain.notifyTrapTriggered(h.id, this.elapsedTime)) {
             h.popped = true;
             h.activated = true;
+            h.hunterState = 'emerging';
+            h.emergeTimer = 0;
             h.revealFlash = 0.36;
             this.totalTrolls += 1;
             this.surpriseTimer = 0.6;
             this.addShake(6);
             devilBrain.recordHazardCue(this.levelTime);
-            soundEngine.playHiddenSpikeErupt();
+            if (h.enableTracking) {
+              soundEngine.playHunterEmerge();
+              this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#78716c', 9, 135, 'debris');
+              this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#a8a29e', 7, 95, 'smoke');
+            } else {
+              soundEngine.playHiddenSpikeErupt();
+              this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#a1a1aa', 6, 85, 'smoke');
+            }
             this.spawnShockwave(h.x + h.w / 2, h.y + h.h / 2, '#ff2e4c', 50);
             this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#ff2e4c', 10, 140, 'spark');
-            this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#a1a1aa', 6, 85, 'smoke');
-            this.spawnTag(h.x + h.w / 2, h.y - 14, 'সারপ্রাইজ!', '#ff2e4c');
+            this.spawnTag(h.x + h.w / 2, h.y - 14, h.enableTracking ? 'শিকারি ফাঁদ!' : 'সারপ্রাইজ!', '#ff2e4c');
           }
         }
       }
 
       if (h.kind === 'pop_spike' && h.popped && h.popProgress < 1) {
-        h.popProgress = Math.min(1, h.popProgress + dt * 14);
+        h.popProgress = Math.min(1, h.popProgress + dt * (h.enableTracking ? 9.5 : 14));
+      }
+
+      if (h.kind === 'pop_spike' && h.enableTracking) {
+        if (h.scrapeCooldown > 0) {
+          h.scrapeCooldown = Math.max(0, h.scrapeCooldown - dt);
+        }
+        const hunterRes = stepUndergroundHunter(
+          {
+            x: h.x,
+            y: h.y,
+            w: h.w,
+            h: h.h,
+            origX: h.origX,
+            origY: h.origY,
+            vx: h.vx,
+            popped: h.popped,
+            popProgress: h.popProgress,
+            emergeTimer: h.emergeTimer,
+            hunterType: h.hunterType ?? 'stalker',
+            minX: h.minX ?? h.origX,
+            maxX: h.maxX ?? h.origX + h.w,
+            trackSpeed: h.trackSpeed,
+            enableTracking: h.enableTracking,
+            aiSpeedMult,
+          },
+          dt,
+          this.px + PLAYER_W / 2,
+          this.pvx,
+          this.platforms,
+          this.currentLevel.id
+        );
+        h.x = hunterRes.x;
+        h.y = hunterRes.y;
+        h.vx = hunterRes.vx;
+        h.emergeTimer = hunterRes.emergeTimer;
+        h.hunterState = hunterRes.hunterState;
+        if (hunterRes.hunterState === 'hunting') {
+          h.aiState = 'executing';
+        }
+        if (hunterRes.emitDust && this.particles.length < 160) {
+          this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#78716c', 1, 48, 'smoke');
+          if (h.scrapeCooldown <= 0) {
+            soundEngine.playHunterScrape();
+            h.scrapeCooldown = 0.24;
+          }
+        }
       }
 
       if (h.stealth && !h.activated) {
@@ -1633,6 +1784,11 @@ export class GameEngine {
         continue;
       }
 
+      if (h.activated && this.px > h.x + h.w + 24 && !this.avoidedTrapIds.has(h.id)) {
+        this.avoidedTrapIds.add(h.id);
+        devilBrain.recordTrapAvoided(h.id, h.kind, this.elapsedTime);
+      }
+
       const padX = 5;
       const padY = 4;
       if (
@@ -1653,7 +1809,7 @@ export class GameEngine {
             : h.kind === 'pop_spike' || h.stealth
               ? 'hidden_trap'
               : 'spike';
-        this.triggerDeath(deathReason);
+        this.triggerDeath(deathReason, true, h.id, h.kind);
         return;
       }
     }
@@ -1701,7 +1857,7 @@ export class GameEngine {
 
         if (door.isFake) {
           soundEngine.playFakeDoor();
-          this.triggerDeath('fake_door');
+          this.triggerDeath('fake_door', true, door.id, 'fake_door');
           return;
         }
 
@@ -1714,6 +1870,7 @@ export class GameEngine {
 
         if (this.currentLevel.id === 20 && this.isPhase2) {
           devilBrain.finalizeRound(true, this.levelTime, this.deathsThisLevel);
+          devilEvolution.markLevelCompleted(20);
           soundEngine.playFinalVictory();
           this.victoryPoseActive = true;
           this.victoryPoseTimer = 0.55;
@@ -1722,6 +1879,7 @@ export class GameEngine {
           this.spawnParticles(this.px + PLAYER_W / 2, this.py + PLAYER_H / 2, '#22ff88', 22, 190, 'spark');
         } else {
           devilBrain.finalizeRound(true, this.levelTime, this.deathsThisLevel);
+          devilEvolution.markLevelCompleted(this.currentLevel.id);
           soundEngine.playLevelClear();
           const roast = trollDeck.getLevelClearRoast(this.playerName);
           this.victoryPoseActive = true;
@@ -1788,15 +1946,23 @@ export class GameEngine {
       if (h.kind === 'pop_spike' && !h.popped) {
         h.popped = true;
         h.activated = true;
+        h.hunterState = 'emerging';
+        h.emergeTimer = 0;
         h.revealFlash = 0.38;
         this.totalTrolls += 1;
         this.surpriseTimer = 0.6;
         this.addShake(6);
-        soundEngine.playHiddenSpikeErupt();
+        if (h.enableTracking) {
+          soundEngine.playHunterEmerge();
+          this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#78716c', 9, 135, 'debris');
+          this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#a8a29e', 7, 95, 'smoke');
+        } else {
+          soundEngine.playHiddenSpikeErupt();
+          this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#a1a1aa', 6, 90, 'smoke');
+        }
         this.spawnShockwave(h.x + h.w / 2, h.y + h.h / 2, '#ff2e4c', 52);
         this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#ff2e4c', 12, 145, 'spark');
-        this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#a1a1aa', 6, 90, 'smoke');
-        this.spawnTag(h.x + h.w / 2, h.y - 14, 'সারপ্রাইজ!', '#ff2e4c');
+        this.spawnTag(h.x + h.w / 2, h.y - 14, h.enableTracking ? 'শিকারি ফাঁদ!' : 'সারপ্রাইজ!', '#ff2e4c');
       } else if (!h.activated) {
         h.activated = true;
         h.revealFlash = 0.4;
@@ -1832,7 +1998,10 @@ export class GameEngine {
   }
 
   getAIDebugSnapshot(): AIDebugSnapshot {
-    return devilBrain.getDebugSnapshot();
+    return {
+      ...devilBrain.getDebugSnapshot(),
+      evolution: devilEvolution.getDebugSummary(),
+    };
   }
 
   private pushHud(force: boolean): void {
