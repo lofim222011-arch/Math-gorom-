@@ -1,0 +1,1956 @@
+import { type CharacterAnimState } from './character';
+import { soundEngine } from './audio';
+import { devilBrain } from './devilBrain';
+import { getLevel } from './levels';
+import {
+  renderGameFrame,
+  VIEWPORT_HEIGHT,
+  VIEWPORT_WIDTH,
+  type FloatingTag,
+  type Particle,
+  type Shockwave,
+} from './renderer';
+import {
+  getDifficultyTier,
+  getPresetGraphics,
+  getWorldThemeById,
+  getWorldThemeForLevel,
+  type WorldTheme,
+} from './themes';
+import { trollDeck } from './trollMessages';
+import type {
+  AIDebugSnapshot,
+  CheckpointDef,
+  DeathEventPayload,
+  DeathReason,
+  DoorDef,
+  GraphicsSettings,
+  GravityZoneDef,
+  HazardDef,
+  HudSnapshot,
+  LevelDef,
+  PlatformDef,
+  TrapBrainState,
+  TrapPersonality,
+  TriggerZoneDef,
+  TrollButtonDef,
+} from './types';
+
+interface RuntimePlatform extends PlatformDef {
+  origX: number;
+  origY: number;
+  vx: number;
+  vy: number;
+  phase: number;
+  reversedMid: boolean;
+  crumbleTimer: number;
+  crumbling: boolean;
+  broken: boolean;
+  revealed: boolean;
+  falling: boolean;
+  fallVy: number;
+  active: boolean;
+  revealFlash: number;
+  shimmerAlpha: number;
+  isPhasedOut: boolean;
+  phaseFraction: number;
+  phaseTimer: number;
+  teleportTimer: number;
+  teleportFlash: number;
+  atTeleportDest: boolean;
+  chunkMin: number;
+  chunkMax: number;
+  aiState?: TrapBrainState;
+}
+
+interface RuntimeHazard extends HazardDef {
+  origX: number;
+  origY: number;
+  vx: number;
+  vy: number;
+  popped: boolean;
+  popProgress: number;
+  falling: boolean;
+  fallVy: number;
+  moveDir: number;
+  activated: boolean;
+  revealFlash: number;
+  chunkMin: number;
+  chunkMax: number;
+  aiState?: TrapBrainState;
+}
+
+interface RuntimeDoor extends DoorDef {
+  origX: number;
+  origY: number;
+  evadeCount: number;
+  isOpen: boolean;
+}
+
+interface RuntimeCheckpoint extends CheckpointDef {
+  triggered: boolean;
+}
+
+interface RuntimeButton extends TrollButtonDef {
+  pressed: boolean;
+}
+
+export interface EngineCallbacks {
+  onHudUpdate: (hud: HudSnapshot) => void;
+  onPlayerDeath: (payload: DeathEventPayload) => void;
+  onLevelComplete: (levelId: number, roastMessage: string) => void;
+  onFakeVictoryTrigger: () => void;
+  onFinalVictory: () => void;
+}
+
+const PLAYER_W = 24;
+const PLAYER_H = 32;
+const MOVE_SPEED = 270;
+const JUMP_VEL = 560;
+const BASE_GRAVITY = 1450;
+const COYOTE_TIME = 0.1;
+const JUMP_BUFFER = 0.12;
+const CHUNK_WIDTH = 640;
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+export class GameEngine {
+  private canvas: HTMLCanvasElement;
+  private ctx: CanvasRenderingContext2D;
+  private callbacks: EngineCallbacks;
+
+  private rafId: number | null = null;
+  private lastTimestamp = 0;
+  private paused = false;
+  private frozenForDeath = false;
+  private deathAnimTimer = 0;
+  private hitstopTimer = 0;
+  private elapsedTime = 0;
+  private levelTime = 0;
+
+  private playerName = 'বীর';
+  private screenShakeEnabled = true;
+  private graphics: GraphicsSettings = getPresetGraphics('high');
+
+  private currentLevel: LevelDef = getLevel(1);
+  private worldWidth = 2000;
+  private worldHeight = 720;
+  private isPhase2 = false;
+  private deathsThisLevel = 0;
+  private totalDeaths = 0;
+  private totalTrolls = 0;
+  private secretsFound = 0;
+
+  // Player state
+  private px = 60;
+  private py = 420;
+  private pvx = 0;
+  private pvy = 0;
+  private onGround = false;
+  private facing: 1 | -1 = 1;
+  private coyoteTimer = 0;
+  private jumpBufferTimer = 0;
+  private scaleX = 1;
+  private scaleY = 1;
+  private runCycle = 0;
+  private surpriseTimer = 0;
+  private landAnimTimer = 0;
+  private victoryPoseActive = false;
+  private victoryPoseTimer = 0;
+  private pendingWinData: { levelId: number; roast: string; isFinal: boolean } | null = null;
+  private trail: Array<{ x: number; y: number }> = [];
+  private scarfPoints: Array<{ x: number; y: number }> = [];
+
+  // Active checkpoint
+  private activeSpawn = { x: 60, y: 420 };
+  private checkpointActive = false;
+
+  // Input state
+  private keysHeld = { left: false, right: false, jump: false };
+  private touchHeld = { left: false, right: false, jump: false };
+  private touchAxisX = 0;
+  private jumpJustPressed = false;
+  private jumpReleased = false;
+
+  // Runtime world objects & Chunk streaming
+  private platforms: RuntimePlatform[] = [];
+  private hazards: RuntimeHazard[] = [];
+  private doors: RuntimeDoor[] = [];
+  private checkpoints: RuntimeCheckpoint[] = [];
+  private gravityZones: GravityZoneDef[] = [];
+  private buttons: RuntimeButton[] = [];
+  private triggers: TriggerZoneDef[] = [];
+
+  // Camera, Environmental Events & VFX state
+  private camX = 0;
+  private camY = 0;
+  private controlsReversed = false;
+  private reverseTimer = 0;
+  private gravityScale = 1;
+  private cameraZoom = 1;
+  private targetZoom = 1;
+  private cameraZoomTimer = 0;
+  private shakeMagnitude = 0;
+  private chromaticTimer = 0;
+  private levelTransitionAlpha = 0.85;
+  private activeTaunt: string | null = null;
+  private tauntTimer = 0;
+
+  private envWindX = 0;
+  private envEventTimer = 0;
+  private envEventLabel: string | null = null;
+  private envEventTint: string | undefined = undefined;
+  private nextAmbientEnvTime = 11;
+
+  private jumpLocationsX: number[] = [];
+  private triggeredZoneIds = new Set<string>();
+  private zoneWaitTimers = new Map<string, number>();
+  private idleTimer = 0;
+  private idleWarned = false;
+  private idleAnvil: { x: number; y: number; vy: number; active: boolean } | null = null;
+
+  // FX pools
+  private particles: Particle[] = [];
+  private shockwaves: Shockwave[] = [];
+  private floatingTags: FloatingTag[] = [];
+  private bgMotes: Array<{ x: number; y: number; r: number; s: number; a: number }> = [];
+  private lastHudPush = 0;
+
+  constructor(canvas: HTMLCanvasElement, callbacks: EngineCallbacks) {
+    this.canvas = canvas;
+    const context = canvas.getContext('2d');
+    if (!context) {
+      throw new Error('Could not initialize 2D canvas context');
+    }
+    this.ctx = context;
+    this.callbacks = callbacks;
+
+    for (let i = 0; i < 48; i++) {
+      this.bgMotes.push({
+        x: Math.random() * VIEWPORT_WIDTH,
+        y: Math.random() * VIEWPORT_HEIGHT,
+        r: 1 + Math.random() * 2.2,
+        s: 8 + Math.random() * 20,
+        a: 0.14 + Math.random() * 0.28,
+      });
+    }
+
+    this.bindInputs();
+  }
+
+  private getCurrentTheme(): WorldTheme {
+    if (this.isPhase2) return getWorldThemeForLevel(this.currentLevel.id, true);
+    if (this.currentLevel.themeId) return getWorldThemeById(this.currentLevel.themeId);
+    return getWorldThemeForLevel(this.currentLevel.id, false);
+  }
+
+  private handleKeyDown = (e: KeyboardEvent) => {
+    if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'Space', ' '].includes(e.key)) {
+      if (document.activeElement?.tagName !== 'INPUT') {
+        e.preventDefault();
+      }
+    }
+    soundEngine.unlock();
+
+    if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
+      this.keysHeld.left = true;
+    } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') {
+      this.keysHeld.right = true;
+    } else if (
+      e.key === 'ArrowUp' ||
+      e.key === 'w' ||
+      e.key === 'W' ||
+      e.key === ' ' ||
+      e.code === 'Space'
+    ) {
+      if (!this.keysHeld.jump) {
+        this.jumpJustPressed = true;
+      }
+      this.keysHeld.jump = true;
+    }
+  };
+
+  private handleKeyUp = (e: KeyboardEvent) => {
+    if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
+      this.keysHeld.left = false;
+    } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') {
+      this.keysHeld.right = false;
+    } else if (
+      e.key === 'ArrowUp' ||
+      e.key === 'w' ||
+      e.key === 'W' ||
+      e.key === ' ' ||
+      e.code === 'Space'
+    ) {
+      this.keysHeld.jump = false;
+      this.jumpReleased = true;
+    }
+  };
+
+  private handleBlur = () => {
+    this.keysHeld.left = false;
+    this.keysHeld.right = false;
+    this.keysHeld.jump = false;
+    this.touchHeld.left = false;
+    this.touchHeld.right = false;
+    this.touchHeld.jump = false;
+    this.touchAxisX = 0;
+  };
+
+  private bindInputs(): void {
+    window.addEventListener('keydown', this.handleKeyDown, { passive: false });
+    window.addEventListener('keyup', this.handleKeyUp);
+    window.addEventListener('blur', this.handleBlur);
+  }
+
+  destroy(): void {
+    this.stop();
+    window.removeEventListener('keydown', this.handleKeyDown);
+    window.removeEventListener('keyup', this.handleKeyUp);
+    window.removeEventListener('blur', this.handleBlur);
+  }
+
+  setTouchInput(control: 'left' | 'right' | 'jump', pressed: boolean): void {
+    soundEngine.unlock();
+    if (control === 'jump') {
+      if (pressed && !this.touchHeld.jump) {
+        this.jumpJustPressed = true;
+      }
+      if (!pressed && this.touchHeld.jump) {
+        this.jumpReleased = true;
+      }
+    }
+    this.touchHeld[control] = pressed;
+  }
+
+  setTouchAxis(axisX: number): void {
+    soundEngine.unlock();
+    this.touchAxisX = clamp(axisX, -1, 1);
+  }
+
+  setPlayerInfo(
+    name: string,
+    totalDeaths: number,
+    totalTrolls: number,
+    screenShake: boolean,
+    graphics?: GraphicsSettings
+  ): void {
+    this.playerName = name;
+    this.totalDeaths = totalDeaths;
+    this.totalTrolls = totalTrolls;
+    this.screenShakeEnabled = screenShake;
+    if (graphics) {
+      this.graphics = graphics;
+    }
+    this.pushHud(true);
+  }
+
+  setPaused(paused: boolean): void {
+    this.paused = paused;
+    if (paused) {
+      this.handleBlur();
+    } else {
+      this.lastTimestamp = performance.now();
+    }
+  }
+
+  loadLevel(levelIndexZeroBased: number, keepCheckpoint = false): void {
+    const levelId = Math.max(1, Math.floor(levelIndexZeroBased) + 1);
+    const level = getLevel(levelId);
+    this.currentLevel = level;
+    this.isPhase2 = false;
+    if (!keepCheckpoint) {
+      this.deathsThisLevel = 0;
+      this.levelTime = 0;
+      this.secretsFound = 0;
+      this.activeSpawn = { ...level.spawn };
+      this.checkpointActive = false;
+    }
+    this.levelTransitionAlpha = 0.9;
+    this.resetWorldEntities();
+    soundEngine.setThemeBaseHz(this.getCurrentTheme().musicBaseHz);
+    this.frozenForDeath = false;
+    this.pushHud(true);
+  }
+
+  enterBossPhase2(): void {
+    if (!this.currentLevel.phase2Override) return;
+    this.isPhase2 = true;
+    this.activeSpawn = { ...this.currentLevel.phase2Override.spawn };
+    this.checkpointActive = false;
+    this.levelTransitionAlpha = 0.9;
+    this.chromaticTimer = 0.45;
+    this.resetWorldEntities();
+    soundEngine.setThemeBaseHz(this.getCurrentTheme().musicBaseHz);
+    this.frozenForDeath = false;
+    this.showTaunt('আসল ফাইনাল চ্যালেঞ্জ শুরু! 😈', 2.8);
+    this.addShake(10);
+    this.pushHud(true);
+  }
+
+  respawnAtCheckpoint(): void {
+    this.resetWorldEntities();
+    this.frozenForDeath = false;
+    this.levelTransitionAlpha = 0.28;
+    this.pushHud(true);
+  }
+
+  restartLevelFull(): void {
+    this.isPhase2 = false;
+    this.levelTime = 0;
+    this.secretsFound = 0;
+    this.activeSpawn = { ...this.currentLevel.spawn };
+    this.checkpointActive = false;
+    this.levelTransitionAlpha = 0.45;
+    this.resetWorldEntities();
+    soundEngine.setThemeBaseHz(this.getCurrentTheme().musicBaseHz);
+    this.frozenForDeath = false;
+    this.pushHud(true);
+  }
+
+  private resetWorldEntities(): void {
+    const src =
+      this.isPhase2 && this.currentLevel.phase2Override
+        ? this.currentLevel.phase2Override
+        : this.currentLevel;
+
+    this.worldWidth =
+      (this.isPhase2 && this.currentLevel.phase2Override?.worldWidth) ||
+      this.currentLevel.worldWidth ||
+      VIEWPORT_WIDTH;
+    this.worldHeight =
+      (this.isPhase2 && this.currentLevel.phase2Override?.worldHeight) ||
+      this.currentLevel.worldHeight ||
+      VIEWPORT_HEIGHT;
+
+    this.px = this.activeSpawn.x;
+    this.py = this.activeSpawn.y;
+    this.pvx = 0;
+    this.pvy = 0;
+    this.onGround = false;
+    this.facing = 1;
+    this.coyoteTimer = 0;
+    this.jumpBufferTimer = 0;
+    this.scaleX = 1;
+    this.scaleY = 1;
+    this.runCycle = 0;
+    this.surpriseTimer = 0;
+    this.landAnimTimer = 0;
+    this.victoryPoseActive = false;
+    this.victoryPoseTimer = 0;
+    this.pendingWinData = null;
+    this.deathAnimTimer = 0;
+    this.trail = [];
+    this.scarfPoints = Array.from({ length: 5 }, (_, idx) => ({
+      x: this.px + PLAYER_W / 2 - idx * 4,
+      y: this.py + 8,
+    }));
+
+    // Snap camera immediately to clamped player spawn view
+    this.camX = clamp(
+      this.px + PLAYER_W / 2 - VIEWPORT_WIDTH * 0.35,
+      0,
+      Math.max(0, this.worldWidth - VIEWPORT_WIDTH)
+    );
+    this.camY = clamp(
+      this.py + PLAYER_H / 2 - VIEWPORT_HEIGHT * 0.56,
+      0,
+      Math.max(0, this.worldHeight - VIEWPORT_HEIGHT)
+    );
+
+    this.controlsReversed = false;
+    this.reverseTimer = 0;
+    this.gravityScale = 1;
+    this.cameraZoom = 1;
+    this.targetZoom = 1;
+    this.cameraZoomTimer = 0;
+    this.shakeMagnitude = 0;
+    this.chromaticTimer = 0;
+    this.envWindX = 0;
+    this.envEventTimer = 0;
+    this.envEventLabel = null;
+    this.envEventTint = undefined;
+    this.nextAmbientEnvTime = 12;
+
+    this.jumpLocationsX = [];
+    this.triggeredZoneIds.clear();
+    this.zoneWaitTimers.clear();
+    this.idleTimer = 0;
+    this.idleWarned = false;
+    this.idleAnvil = null;
+    this.floatingTags = [];
+    this.particles = [];
+    this.shockwaves = [];
+
+    this.platforms = src.platforms.map((p) => {
+      const spanMinX =
+        p.kind === 'rotating'
+          ? (p.pivotX ?? p.x) - (p.orbitRadiusX ?? 75) - p.w
+          : Math.min(p.x, p.x + (p.dx ?? 0));
+      const spanMaxX =
+        p.kind === 'rotating'
+          ? (p.pivotX ?? p.x) + (p.orbitRadiusX ?? 75) + p.w
+          : Math.max(p.x + p.w, p.x + p.w + (p.dx ?? 0));
+
+      return {
+        ...p,
+        origX: p.x,
+        origY: p.y,
+        vx: 0,
+        vy: 0,
+        phase: p.phaseOffset ?? 0,
+        reversedMid: false,
+        crumbleTimer: p.crumbleDelay ?? (p.kind === 'hidden_hole' ? 0.14 : 0.35),
+        crumbling: false,
+        broken: false,
+        revealed:
+          p.kind !== 'invisible_block' &&
+          p.kind !== 'invisible_safe' &&
+          p.kind !== 'hidden_hole' &&
+          p.kind !== 'falling_trap' &&
+          !p.disguised,
+        falling: false,
+        fallVy: 0,
+        active: !p.activateOnTriggerId && !(p.kind === 'invisible_block' && p.appearOnTriggerId),
+        revealFlash: 0,
+        shimmerAlpha: 0,
+        isPhasedOut: false,
+        phaseFraction: 0,
+        phaseTimer: (p.phaseOffset ?? 0) % ((p.activeDuration ?? 2.2) + (p.offDuration ?? 1.0)),
+        teleportTimer: 0,
+        teleportFlash: 0,
+        atTeleportDest: false,
+        chunkMin: Math.floor(spanMinX / CHUNK_WIDTH),
+        chunkMax: Math.floor(spanMaxX / CHUNK_WIDTH),
+      };
+    });
+
+    this.hazards = src.hazards.map((h) => {
+      const spanMinX = Math.min(h.x, h.x + (h.moveRangeX ?? 0));
+      const spanMaxX = Math.max(h.x + h.w, h.x + h.w + (h.moveRangeX ?? 0));
+      return {
+        ...h,
+        origX: h.x,
+        origY: h.y,
+        vx: 0,
+        vy: 0,
+        popped: h.kind !== 'pop_spike',
+        popProgress: h.kind === 'pop_spike' ? 0 : 1,
+        falling: false,
+        fallVy: 0,
+        moveDir: 1,
+        activated: h.kind !== 'pop_spike' && !h.stealth && !h.activateOnTriggerId,
+        revealFlash: 0,
+        chunkMin: Math.floor(spanMinX / CHUNK_WIDTH),
+        chunkMax: Math.floor(spanMaxX / CHUNK_WIDTH),
+      };
+    });
+
+    this.doors = src.doors.map((d) => ({
+      ...d,
+      origX: d.x,
+      origY: d.y,
+      evadeCount: 0,
+      isOpen: !d.requiresSwitchId,
+    }));
+
+    this.checkpoints = (this.isPhase2 ? [] : this.currentLevel.checkpoints ?? []).map((c) => ({
+      ...c,
+      triggered: false,
+    }));
+
+    this.gravityZones = src.gravityZones ? [...src.gravityZones] : [];
+    this.buttons = (this.isPhase2 ? [] : this.currentLevel.buttons ?? []).map((b) => ({
+      ...b,
+      pressed: false,
+    }));
+    this.triggers = src.triggers ? [...src.triggers] : [];
+
+    // Register autonomous trap AI network
+    devilBrain.clearTraps();
+    devilBrain.beginLevelSession();
+
+    for (const p of this.platforms) {
+      if (
+        p.kind === 'moving' ||
+        p.kind === 'rotating' ||
+        p.kind === 'temp_safe' ||
+        p.kind === 'crumble' ||
+        p.kind === 'hidden_hole' ||
+        p.kind === 'falling_trap'
+      ) {
+        const personality: TrapPersonality =
+          p.aiPersonality ??
+          (p.kind === 'moving' || p.kind === 'rotating' || p.kind === 'temp_safe'
+            ? 'intelligent_platform'
+            : 'deception');
+        p.aiPersonality = personality;
+        devilBrain.registerTrap({
+          id: p.id,
+          kind: p.kind,
+          x: p.x,
+          y: p.y,
+          w: p.w,
+          h: p.h,
+          personality,
+          groupId: p.aiGroupId,
+        });
+      }
+    }
+
+    for (const h of this.hazards) {
+      if (h.kind === 'fake_spike') continue;
+      const personality: TrapPersonality =
+        h.aiPersonality ??
+        (h.kind === 'boss_sweeper'
+          ? 'chaos'
+          : h.kind === 'moving_spike'
+            ? 'guardian'
+            : h.kind === 'falling_spike'
+              ? 'predictor'
+              : h.kind === 'pop_spike' || h.stealth
+                ? 'hunter'
+                : 'guardian');
+      h.aiPersonality = personality;
+      devilBrain.registerTrap({
+        id: h.id,
+        kind: h.kind,
+        x: h.x,
+        y: h.y,
+        w: h.w,
+        h: h.h,
+        personality,
+        groupId: h.aiGroupId,
+      });
+    }
+  }
+
+  start(): void {
+    if (this.rafId !== null) return;
+    this.lastTimestamp = performance.now();
+    const tick = (now: number) => {
+      const rawDt = (now - this.lastTimestamp) / 1000;
+      this.lastTimestamp = now;
+      const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+
+      if (!this.paused) {
+        this.update(dt);
+      }
+      this.render();
+      this.rafId = requestAnimationFrame(tick);
+    };
+    this.rafId = requestAnimationFrame(tick);
+  }
+
+  stop(): void {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+  }
+
+  private showTaunt(text: string, duration = 2.2): void {
+    this.activeTaunt = text;
+    this.tauntTimer = duration;
+    this.pushHud(true);
+  }
+
+  private addShake(amount: number): void {
+    if (!this.screenShakeEnabled) return;
+    this.shakeMagnitude = Math.max(this.shakeMagnitude, amount);
+  }
+
+  private spawnShockwave(x: number, y: number, color: string, maxRadius = 64): void {
+    if (this.graphics.preset === 'low' || this.graphics.performanceMode) return;
+    this.shockwaves.push({
+      x,
+      y,
+      radius: 6,
+      maxRadius,
+      color,
+      life: 0.36,
+      maxLife: 0.36,
+    });
+  }
+
+  private spawnParticles(
+    x: number,
+    y: number,
+    color: string,
+    count: number,
+    speed = 150,
+    kind: Particle['kind'] = 'smoke'
+  ): void {
+    const mult =
+      this.graphics.particleQuality === 'low' || this.graphics.performanceMode
+        ? 0.35
+        : this.graphics.particleQuality === 'medium'
+          ? 0.65
+          : 1;
+    const finalCount = Math.max(2, Math.round(count * mult));
+    const maxCap = this.graphics.particleQuality === 'low' ? 75 : 220;
+
+    for (let i = 0; i < finalCount; i++) {
+      if (this.particles.length > maxCap) this.particles.shift();
+      const angle = Math.random() * Math.PI * 2;
+      const mag = (0.35 + Math.random() * 0.65) * speed;
+      this.particles.push({
+        x,
+        y,
+        vx: Math.cos(angle) * mag,
+        vy: Math.sin(angle) * mag - 45,
+        size: kind === 'debris' ? 4 + Math.random() * 5 : 2 + Math.random() * 4,
+        color,
+        life: 0.35 + Math.random() * 0.4,
+        maxLife: 0.75,
+        kind,
+        rot: Math.random() * Math.PI * 2,
+        vrot: (Math.random() - 0.5) * 12,
+      });
+    }
+  }
+
+  private spawnTag(x: number, y: number, text: string, color = '#ff2e4c'): void {
+    this.floatingTags.push({
+      x,
+      y,
+      text,
+      color,
+      life: 1.35,
+      maxLife: 1.35,
+    });
+  }
+
+  private computeProgressPct(): number {
+    const span = Math.max(1, this.worldWidth - this.currentLevel.spawn.x - 200);
+    return Math.round(clamp(((this.px - this.currentLevel.spawn.x) / span) * 100, 0, 100));
+  }
+
+  private triggerDeath(reason: DeathReason, isNewTroll = true): void {
+    if (this.frozenForDeath) return;
+    this.frozenForDeath = true;
+    this.deathAnimTimer = 0;
+    this.hitstopTimer = 0.055;
+    this.chromaticTimer = 0.28;
+    this.addShake(12);
+    this.deathsThisLevel += 1;
+    this.totalDeaths += 1;
+    if (isNewTroll) {
+      this.totalTrolls += 1;
+    }
+
+    const cx = this.px + PLAYER_W / 2;
+    const cy = this.py + PLAYER_H / 2;
+    this.spawnShockwave(cx, cy, '#ff2e4c', 82);
+    this.spawnParticles(cx, cy, '#ff2e4c', 22, 240, 'spark');
+    this.spawnParticles(cx, cy, '#9d4edd', 14, 170, 'smoke');
+    soundEngine.playDeath();
+
+    const adaptationDecision = devilBrain.recordDeath(reason, this.levelTime);
+    const profile = devilBrain.getProfile();
+    const aiHabitDetected =
+      profile.habitFlags.jumpHabit ||
+      profile.habitFlags.runningHabit ||
+      profile.habitFlags.waitingHabit ||
+      profile.habitFlags.routeHabit ||
+      profile.habitFlags.predictablePattern;
+
+    const tier = getDifficultyTier(this.currentLevel.id);
+    const trollMessage = trollDeck.getDeathMessage({
+      playerName: this.playerName,
+      reason,
+      levelId: this.currentLevel.id,
+      deathsThisLevel: this.deathsThisLevel,
+      timeTakenSec: this.levelTime,
+      difficultyNameBn: tier.nameBn,
+      progressPct: this.computeProgressPct(),
+      aiHabitDetected,
+      aiDecision: adaptationDecision,
+    });
+
+    soundEngine.speakTroll(trollMessage);
+    this.pushHud(true);
+    this.callbacks.onPlayerDeath({
+      reason,
+      trollMessage,
+      isNewTroll,
+      secretsFound: this.secretsFound,
+      aiAdaptationTag: aiHabitDetected ? adaptationDecision : undefined,
+    });
+  }
+
+  private isChunkActive(chunkMin: number, chunkMax: number, minActive: number, maxActive: number): boolean {
+    return chunkMax >= minActive && chunkMin <= maxActive;
+  }
+
+  private update(dt: number): void {
+    this.elapsedTime += dt;
+    this.levelTime += dt;
+
+    if (this.levelTransitionAlpha > 0) {
+      this.levelTransitionAlpha = Math.max(0, this.levelTransitionAlpha - dt * 2.6);
+    }
+    if (this.chromaticTimer > 0) {
+      this.chromaticTimer = Math.max(0, this.chromaticTimer - dt);
+    }
+
+    // Update ambient background motes
+    const moteSpeedMult = this.graphics.motionEffects ? 1 : 0.3;
+    const theme = this.getCurrentTheme();
+    for (const m of this.bgMotes) {
+      if (theme.weather === 'rain' || theme.weather === 'snow' || theme.weather === 'sand') {
+        m.y += m.s * 1.4 * moteSpeedMult * dt;
+        if (theme.weather === 'sand' || theme.weather === 'rain') {
+          m.x += 22 * dt;
+        }
+        if (m.y > VIEWPORT_HEIGHT + 10) {
+          m.y = -10;
+          m.x = Math.random() * VIEWPORT_WIDTH;
+        }
+      } else {
+        m.y -= m.s * moteSpeedMult * dt;
+        if (m.y < -10) {
+          m.y = VIEWPORT_HEIGHT + 10;
+          m.x = Math.random() * VIEWPORT_WIDTH;
+        }
+      }
+    }
+
+    // Decay screen shake, particles, shockwaves
+    this.shakeMagnitude *= Math.pow(0.015, dt);
+    if (this.shakeMagnitude < 0.15) this.shakeMagnitude = 0;
+
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const p = this.particles[i];
+      p.life -= dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 440 * dt;
+      if (p.rot !== undefined && p.vrot !== undefined) {
+        p.rot += p.vrot * dt;
+      }
+      if (p.life <= 0) this.particles.splice(i, 1);
+    }
+
+    for (let i = this.shockwaves.length - 1; i >= 0; i--) {
+      const sw = this.shockwaves[i];
+      sw.life -= dt;
+      const prog = 1 - Math.max(0, sw.life / sw.maxLife);
+      sw.radius = 6 + (sw.maxRadius - 6) * (1 - Math.pow(1 - prog, 2));
+      if (sw.life <= 0) this.shockwaves.splice(i, 1);
+    }
+
+    for (let i = this.floatingTags.length - 1; i >= 0; i--) {
+      const tag = this.floatingTags[i];
+      tag.life -= dt;
+      tag.y -= 28 * dt;
+      if (tag.life <= 0) this.floatingTags.splice(i, 1);
+    }
+
+    if (this.hitstopTimer > 0) {
+      this.hitstopTimer -= dt;
+      return;
+    }
+
+    if (this.frozenForDeath) {
+      this.deathAnimTimer += dt;
+      return;
+    }
+
+    if (this.victoryPoseActive) {
+      this.victoryPoseTimer -= dt;
+      if (this.victoryPoseTimer <= 0 && this.pendingWinData) {
+        const win = this.pendingWinData;
+        this.pendingWinData = null;
+        this.victoryPoseActive = false;
+        this.paused = true;
+        if (win.isFinal) {
+          this.callbacks.onFinalVictory();
+        } else {
+          this.callbacks.onLevelComplete(win.levelId, win.roast);
+        }
+      }
+      return;
+    }
+
+    // Throttled Devil Brain AI telemetry & trap coordination tick
+    devilBrain.tick(dt, {
+      elapsedTime: this.elapsedTime,
+      levelTime: this.levelTime,
+      px: this.px,
+      py: this.py,
+      pvx: this.pvx,
+      pvy: this.pvy,
+      facing: this.facing,
+      onGround: this.onGround,
+      worldHeight: this.worldHeight,
+    });
+
+    // Active chunk window around camera for streaming optimization
+    const minActiveChunk = Math.floor(this.camX / CHUNK_WIDTH) - 1;
+    const maxActiveChunk = Math.floor((this.camX + VIEWPORT_WIDTH) / CHUNK_WIDTH) + 1;
+
+    // Timers
+    if (this.landAnimTimer > 0) {
+      this.landAnimTimer = Math.max(0, this.landAnimTimer - dt);
+    }
+    if (this.tauntTimer > 0) {
+      this.tauntTimer -= dt;
+      if (this.tauntTimer <= 0) {
+        this.activeTaunt = null;
+      }
+    }
+    if (this.surpriseTimer > 0) {
+      this.surpriseTimer = Math.max(0, this.surpriseTimer - dt);
+    }
+    if (this.reverseTimer > 0) {
+      this.reverseTimer -= dt;
+      if (this.reverseTimer <= 0) {
+        this.controlsReversed = false;
+      }
+    }
+
+    // Environmental events (wind gusts / atmospheric shifts)
+    if (this.envEventTimer > 0) {
+      this.envEventTimer -= dt;
+      if (this.envEventTimer <= 0) {
+        this.envWindX = 0;
+        this.envEventLabel = null;
+        this.envEventTint = undefined;
+      }
+    } else if (this.currentLevel.envEventsEnabled && this.levelTime > this.nextAmbientEnvTime) {
+      this.nextAmbientEnvTime = this.levelTime + 13 + Math.random() * 5;
+      const dir = Math.random() > 0.5 ? 1 : -1;
+      this.envWindX = dir * 82;
+      this.envEventTimer = 2.8;
+      this.envEventLabel = dir > 0 ? 'দক্ষিণা ঝোড়ো হাওয়া →' : '← উল্টো ঝোড়ো হাওয়া';
+      this.envEventTint = 'rgba(56, 189, 248, 0.05)';
+      soundEngine.playEnvShift();
+      this.pushHud(true);
+    }
+
+    if (this.cameraZoomTimer > 0) {
+      this.cameraZoomTimer -= dt;
+      if (this.cameraZoomTimer <= 0) {
+        this.targetZoom = 1;
+      }
+    }
+    this.cameraZoom += (this.targetZoom - this.cameraZoom) * Math.min(1, dt * 5.5);
+
+    // Smooth 2D World Camera Tracking with lookahead
+    const targetCamX = clamp(
+      this.px + PLAYER_W / 2 - VIEWPORT_WIDTH * 0.42 + this.facing * 45,
+      0,
+      Math.max(0, this.worldWidth - VIEWPORT_WIDTH)
+    );
+    const targetCamY = clamp(
+      this.py + PLAYER_H / 2 - VIEWPORT_HEIGHT * 0.56,
+      0,
+      Math.max(0, this.worldHeight - VIEWPORT_HEIGHT)
+    );
+    this.camX += (targetCamX - this.camX) * Math.min(1, dt * 6.8);
+    this.camY += (targetCamY - this.camY) * Math.min(1, dt * 6.0);
+
+    // Squash & stretch recovery
+    this.scaleX += (1 - this.scaleX) * Math.min(1, dt * 14);
+    this.scaleY += (1 - this.scaleY) * Math.min(1, dt * 14);
+
+    // Update platforms in active chunks
+    for (const plat of this.platforms) {
+      if (plat.revealFlash > 0) {
+        plat.revealFlash = Math.max(0, plat.revealFlash - dt);
+      }
+      if (plat.teleportFlash > 0) {
+        plat.teleportFlash = Math.max(0, plat.teleportFlash - dt);
+      }
+      if (plat.broken) continue;
+      if (!this.isChunkActive(plat.chunkMin, plat.chunkMax, minActiveChunk, maxActiveChunk)) continue;
+
+      const aiNode = devilBrain.getTrapNode(plat.id);
+      if (aiNode) {
+        plat.aiState = aiNode.state;
+      }
+      const aiSpeedMult = clamp(aiNode?.speedMultiplier ?? 1, 0.85, 1.25);
+
+      if (plat.kind === 'moving' && plat.active) {
+        const prevX = plat.x;
+        const prevY = plat.y;
+        const spd = (plat.speed ?? 1.2) * aiSpeedMult;
+        plat.phase += dt * spd;
+        const t = (Math.sin(plat.phase - Math.PI / 2) + 1) * 0.5;
+        plat.x = plat.origX + (plat.dx ?? 0) * t;
+        plat.y = plat.origY + (plat.dy ?? 0) * t;
+        plat.vx = (plat.x - prevX) / dt;
+        plat.vy = (plat.y - prevY) / dt;
+
+        if (plat.reverseOnMid && !plat.reversedMid && Math.abs(t - 0.5) < 0.08 && this.onGround) {
+          const onThis =
+            this.px + PLAYER_W > plat.x &&
+            this.px < plat.x + plat.w &&
+            Math.abs(this.py + PLAYER_H - plat.y) < 6;
+          if (onThis) {
+            plat.reversedMid = true;
+            plat.phase += 1.6;
+            devilBrain.notifyTrapTriggered(plat.id, this.elapsedTime);
+            soundEngine.playTrapActivate();
+            this.spawnShockwave(plat.x + plat.w / 2, plat.y, '#a855f7', 50);
+            this.spawnTag(plat.x + plat.w / 2, plat.y - 16, 'হঠাৎ উল্টো!', '#a855f7');
+          }
+        }
+      }
+
+      if (plat.kind === 'rotating' && plat.active) {
+        const prevX = plat.x;
+        const prevY = plat.y;
+        const spd = (plat.speed ?? 1.4) * aiSpeedMult;
+        plat.phase += dt * spd;
+        const pivotX = plat.pivotX ?? plat.origX;
+        const pivotY = plat.pivotY ?? plat.origY;
+        const rx = plat.orbitRadiusX ?? 62;
+        const ry = plat.orbitRadiusY ?? 42;
+        plat.x = pivotX + Math.cos(plat.phase) * rx - plat.w / 2;
+        plat.y = pivotY + Math.sin(plat.phase) * ry - plat.h / 2;
+        plat.vx = (plat.x - prevX) / dt;
+        plat.vy = (plat.y - prevY) / dt;
+      }
+
+      if (plat.kind === 'teleport' && plat.active) {
+        const interval = plat.teleportInterval ?? 2.4;
+        plat.teleportTimer += dt;
+        if (plat.teleportTimer >= interval) {
+          plat.teleportTimer = 0;
+          plat.atTeleportDest = !plat.atTeleportDest;
+          const oldX = plat.x;
+          const oldY = plat.y;
+          plat.x = plat.atTeleportDest ? plat.origX + (plat.dx ?? 0) : plat.origX;
+          plat.y = plat.atTeleportDest ? plat.origY + (plat.dy ?? 0) : plat.origY;
+          plat.teleportFlash = 0.35;
+          if (Math.abs(oldX - this.px) < 560) {
+            soundEngine.playTeleport();
+            this.spawnShockwave(oldX + plat.w / 2, oldY + plat.h / 2, '#e879f9', 42);
+            this.spawnParticles(plat.x + plat.w / 2, plat.y + plat.h / 2, '#e879f9', 10, 110, 'spark');
+          }
+        }
+      }
+
+      if (plat.kind === 'temp_safe' && plat.active) {
+        const activeDur = plat.activeDuration ?? 2.1;
+        const offDur = plat.offDuration ?? 1.05;
+        const cycle = activeDur + offDur;
+        plat.phaseTimer = (plat.phaseTimer + dt * aiSpeedMult) % cycle;
+        plat.isPhasedOut = plat.phaseTimer >= activeDur;
+        plat.phaseFraction = plat.isPhasedOut ? 1 : plat.phaseTimer / activeDur;
+      }
+
+      if ((plat.kind === 'crumble' || plat.kind === 'hidden_hole') && plat.crumbling) {
+        plat.crumbleTimer -= dt;
+        if (plat.crumbleTimer <= 0) {
+          plat.broken = true;
+          this.addShake(plat.kind === 'hidden_hole' ? 7 : 5);
+          this.spawnShockwave(
+            plat.x + plat.w / 2,
+            plat.y + plat.h / 2,
+            plat.kind === 'hidden_hole' ? '#ff2e4c' : '#f97316',
+            52
+          );
+          this.spawnParticles(plat.x + plat.w / 2, plat.y + plat.h / 2, '#9a4c2a', 16, 175, 'debris');
+          this.spawnParticles(plat.x + plat.w / 2, plat.y + plat.h / 2, '#f97316', 10, 120, 'smoke');
+          soundEngine.playFloorBreak();
+        }
+      }
+
+      if (plat.kind === 'falling_trap') {
+        if (!plat.falling) {
+          const playerUnder =
+            this.px + PLAYER_W > plat.x - 10 &&
+            this.px < plat.x + plat.w + 10 &&
+            this.py > plat.y &&
+            this.py - plat.y < 320;
+          if (playerUnder && !this.buttons.some((b) => b.targetId === plat.id)) {
+            plat.falling = true;
+            plat.revealed = true;
+            plat.revealFlash = 0.28;
+            soundEngine.playTrapActivate();
+            this.addShake(4);
+            this.spawnParticles(plat.x + plat.w / 2, plat.y + plat.h, '#ff2e4c', 8, 95, 'spark');
+            this.spawnTag(plat.x + plat.w / 2, plat.y + 20, 'সাবধান!', '#ff2e4c');
+          }
+        } else {
+          plat.fallVy += 920 * dt;
+          plat.y += plat.fallVy * dt;
+          if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, plat.x, plat.y, plat.w, plat.h)) {
+            this.triggerDeath('falling_trap');
+            return;
+          }
+        }
+      }
+
+      if (plat.kind === 'invisible_safe') {
+        const dist = Math.hypot(
+          this.px + PLAYER_W / 2 - (plat.x + plat.w / 2),
+          this.py + PLAYER_H / 2 - (plat.y + plat.h / 2)
+        );
+        plat.shimmerAlpha = dist < 175 ? Math.max(0.18, (1 - dist / 175) * 0.62) : 0.06;
+      }
+    }
+
+    // Check gravity zones
+    let activeGrav = 1;
+    const pcx = this.px + PLAYER_W / 2;
+    const pcy = this.py + PLAYER_H / 2;
+    for (const gz of this.gravityZones) {
+      if (pcx >= gz.x && pcx <= gz.x + gz.w && pcy >= gz.y && pcy <= gz.y + gz.h) {
+        activeGrav = gz.gravityScale;
+      }
+    }
+    if (activeGrav !== this.gravityScale) {
+      this.gravityScale = activeGrav;
+      soundEngine.playControlReverse();
+      this.spawnShockwave(pcx, pcy, '#22ff88', 54);
+      this.spawnTag(pcx, pcy - 18, activeGrav < 0 ? 'গ্রেভিটি উল্টেছে!' : 'স্বাভাবিক!', '#22ff88');
+      this.pushHud(true);
+    }
+
+    // Input processing (keyboard + virtual joystick)
+    const keyAxis = (this.keysHeld.right ? 1 : 0) - (this.keysHeld.left ? 1 : 0);
+    const touchBtnAxis = (this.touchHeld.right ? 1 : 0) - (this.touchHeld.left ? 1 : 0);
+    const rawAxis =
+      keyAxis !== 0 ? keyAxis : Math.abs(this.touchAxisX) > 0.01 ? this.touchAxisX : touchBtnAxis;
+    const moveAxis = this.controlsReversed ? -rawAxis : rawAxis;
+    const moveDir = Math.abs(moveAxis) > 0.05 ? Math.sign(moveAxis) : 0;
+
+    const targetVx = moveAxis * MOVE_SPEED + this.envWindX * (this.onGround ? 0.25 : 0.72);
+    const accel = this.onGround ? 2850 : 2000;
+    const decel = this.onGround ? 2600 : 1000;
+    const rate = moveDir !== 0 ? accel : decel;
+
+    if (this.pvx < targetVx) {
+      this.pvx = Math.min(targetVx, this.pvx + rate * dt);
+    } else if (this.pvx > targetVx) {
+      this.pvx = Math.max(targetVx, this.pvx - rate * dt);
+    }
+
+    if (moveDir !== 0) {
+      this.facing = moveDir > 0 ? 1 : -1;
+      if (this.onGround) {
+        this.runCycle += dt * (Math.abs(this.pvx) / MOVE_SPEED);
+      }
+    }
+
+    // Jump buffering & coyote time
+    if (this.onGround) {
+      this.coyoteTimer = COYOTE_TIME;
+    } else {
+      this.coyoteTimer = Math.max(0, this.coyoteTimer - dt);
+    }
+
+    if (this.jumpJustPressed) {
+      this.jumpBufferTimer = JUMP_BUFFER;
+      this.jumpJustPressed = false;
+    } else {
+      this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - dt);
+    }
+
+    if (this.jumpBufferTimer > 0 && this.coyoteTimer > 0) {
+      this.pvy = -JUMP_VEL * this.gravityScale;
+      this.onGround = false;
+      this.coyoteTimer = 0;
+      this.jumpBufferTimer = 0;
+      this.scaleX = 0.78;
+      this.scaleY = 1.24;
+      soundEngine.playJump();
+      devilBrain.recordJump(this.px, this.levelTime);
+      this.spawnParticles(
+        this.px + PLAYER_W / 2,
+        this.gravityScale > 0 ? this.py + PLAYER_H : this.py,
+        '#a855f7',
+        6,
+        85,
+        'smoke'
+      );
+
+      this.jumpLocationsX.push(this.px);
+      if (this.jumpLocationsX.length > 4) this.jumpLocationsX.shift();
+      if (this.jumpLocationsX.length >= 3) {
+        const recent = this.jumpLocationsX.slice(-3);
+        const span = Math.max(...recent) - Math.min(...recent);
+        if (span < 42) {
+          this.onRepeatedJumpPrank();
+          this.jumpLocationsX = [];
+        }
+      }
+    }
+
+    if (this.jumpReleased) {
+      if ((this.gravityScale > 0 && this.pvy < -160) || (this.gravityScale < 0 && this.pvy > 160)) {
+        this.pvy *= 0.52;
+      }
+      this.jumpReleased = false;
+    }
+
+    // Idle prank detector
+    if (this.onGround && Math.abs(this.pvx) < 5) {
+      this.idleTimer += dt;
+      const idleThreshold = this.currentLevel.idlePrankEnabled ? 2.6 : 6.0;
+      if (this.idleTimer > idleThreshold && !this.idleWarned) {
+        this.idleWarned = true;
+        const taunt = trollDeck.getIdleTaunt(this.playerName);
+        this.showTaunt(taunt, 2.5);
+        soundEngine.playTrapActivate();
+        this.idleAnvil = { x: this.px - 4, y: this.camY - 40, vy: 0, active: true };
+        this.totalTrolls += 1;
+      }
+    } else {
+      this.idleTimer = 0;
+    }
+
+    if (this.idleAnvil?.active) {
+      this.idleAnvil.vy += 1100 * dt;
+      this.idleAnvil.y += this.idleAnvil.vy * dt;
+      if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, this.idleAnvil.x, this.idleAnvil.y, 32, 26)) {
+        this.triggerDeath('idle_anvil');
+        return;
+      }
+      if (this.idleAnvil.y > this.worldHeight + 40) {
+        this.idleAnvil.active = false;
+      }
+    }
+
+    // Apply gravity & integrate position
+    this.pvy += BASE_GRAVITY * this.gravityScale * dt;
+    this.pvy = clamp(this.pvy, -920, 920);
+
+    // Horizontal movement & active-chunk collision
+    this.px += this.pvx * dt;
+    if (this.px < 0) this.px = 0;
+    if (this.px + PLAYER_W > this.worldWidth) this.px = this.worldWidth - PLAYER_W;
+
+    for (const plat of this.platforms) {
+      if (!this.isChunkActive(plat.chunkMin, plat.chunkMax, minActiveChunk, maxActiveChunk)) continue;
+      if (
+        plat.broken ||
+        !plat.active ||
+        plat.isPhasedOut ||
+        plat.kind === 'fake_solid' ||
+        plat.kind === 'falling_trap'
+      ) {
+        continue;
+      }
+      if (plat.kind === 'invisible_block' && !plat.revealed) continue;
+      if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, plat.x, plat.y, plat.w, plat.h)) {
+        if (this.pvx > 0) {
+          this.px = plat.x - PLAYER_W;
+        } else if (this.pvx < 0) {
+          this.px = plat.x + plat.w;
+        }
+      }
+    }
+
+    // Vertical movement & active-chunk collision
+    const wasOnGround = this.onGround;
+    this.onGround = false;
+    this.py += this.pvy * dt;
+
+    for (const plat of this.platforms) {
+      if (!this.isChunkActive(plat.chunkMin, plat.chunkMax, minActiveChunk, maxActiveChunk)) continue;
+      if (plat.broken || !plat.active || plat.isPhasedOut || plat.kind === 'falling_trap') continue;
+      if (plat.kind === 'invisible_block' && plat.appearOnTriggerId && !plat.revealed) continue;
+      if (!this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, plat.x, plat.y, plat.w, plat.h)) continue;
+
+      if (plat.kind === 'fake_solid') {
+        plat.broken = true;
+        this.chromaticTimer = 0.18;
+        this.addShake(5);
+        this.spawnShockwave(plat.x + plat.w / 2, plat.y + plat.h / 2, '#a855f7', 58);
+        this.spawnParticles(plat.x + plat.w / 2, plat.y + plat.h / 2, '#9d4edd', 16, 165, 'debris');
+        this.spawnParticles(plat.x + plat.w / 2, plat.y + plat.h / 2, '#e879f9', 8, 100, 'smoke');
+        this.spawnTag(plat.x + plat.w / 2, plat.y - 12, 'ধোঁকা!', '#e879f9');
+        soundEngine.playFloorBreak();
+        this.totalTrolls += 1;
+        continue;
+      }
+
+      if (plat.kind === 'invisible_block' && !plat.revealed) {
+        plat.revealed = true;
+        plat.revealFlash = 0.35;
+        this.totalTrolls += 1;
+        this.surpriseTimer = 0.65;
+        this.addShake(5);
+        soundEngine.playWallSlam();
+        this.spawnShockwave(plat.x + plat.w / 2, plat.y + plat.h / 2, '#ff2e4c', 48);
+        this.spawnParticles(plat.x + plat.w / 2, plat.y + plat.h / 2, '#ff2e4c', 12, 130, 'spark');
+        this.spawnTag(plat.x + plat.w / 2, plat.y - 12, 'ঠাস!', '#ff2e4c');
+      }
+
+      if (plat.kind === 'invisible_safe' && !plat.revealed) {
+        plat.revealed = true;
+        plat.revealFlash = 0.25;
+        this.spawnParticles(plat.x + plat.w / 2, plat.y, '#22ff88', 8, 70, 'spark');
+      }
+
+      if (this.pvy >= 0) {
+        this.py = plat.y - PLAYER_H;
+        this.pvy = 0;
+        if (this.gravityScale > 0) {
+          this.onGround = true;
+          if (!wasOnGround) {
+            this.scaleX = 1.24;
+            this.scaleY = 0.78;
+            this.landAnimTimer = 0.13;
+            soundEngine.playLand();
+            devilBrain.recordLanding(this.px);
+            this.spawnParticles(this.px + PLAYER_W / 2, this.py + PLAYER_H, '#a1a1aa', 5, 60, 'smoke');
+          }
+          if (plat.kind === 'moving' || plat.kind === 'rotating') {
+            this.px += plat.vx * dt;
+            if (plat.kind === 'rotating') {
+              this.py += plat.vy * dt;
+            }
+          }
+          if (plat.kind === 'crumble' && !plat.crumbling) {
+            plat.crumbling = true;
+            plat.revealed = true;
+            plat.revealFlash = 0.22;
+            if (plat.disguised) {
+              soundEngine.playFloorBreak();
+              this.addShake(3);
+              this.spawnParticles(plat.x + plat.w / 2, plat.y, '#f97316', 8, 95, 'debris');
+            }
+            this.spawnTag(plat.x + plat.w / 2, plat.y - 12, 'ভাঙছে!', '#f97316');
+          }
+          if (plat.kind === 'hidden_hole' && !plat.crumbling) {
+            plat.crumbling = true;
+            plat.revealed = true;
+            plat.revealFlash = 0.3;
+            this.totalTrolls += 1;
+            soundEngine.playFloorBreak();
+            this.addShake(4);
+            this.spawnParticles(plat.x + plat.w / 2, plat.y + 4, '#ff2e4c', 10, 110, 'debris');
+            this.spawnTag(plat.x + plat.w / 2, plat.y - 14, 'গর্ত খুলেছে!', '#ff2e4c');
+          }
+        }
+      } else if (this.pvy < 0) {
+        this.py = plat.y + plat.h;
+        this.pvy = 0;
+        if (this.gravityScale < 0) {
+          this.onGround = true;
+          if (!wasOnGround) {
+            this.scaleX = 1.24;
+            this.scaleY = 0.78;
+            this.landAnimTimer = 0.13;
+            soundEngine.playLand();
+          }
+        }
+      }
+    }
+
+    // Scarf physics chain update
+    if (this.scarfPoints.length > 0) {
+      this.scarfPoints[0].x = this.px + PLAYER_W / 2 - this.facing * 4;
+      this.scarfPoints[0].y = this.gravityScale > 0 ? this.py + 10 : this.py + PLAYER_H - 10;
+      for (let i = 1; i < this.scarfPoints.length; i++) {
+        const prev = this.scarfPoints[i - 1];
+        const curr = this.scarfPoints[i];
+        const targetX = prev.x - this.facing * 5.5;
+        const targetY = prev.y + Math.sin(this.elapsedTime * 10 + i) * 1.4;
+        curr.x += (targetX - curr.x) * Math.min(1, dt * 18);
+        curr.y += (targetY - curr.y) * Math.min(1, dt * 18);
+      }
+    }
+
+    // Trail update
+    this.trail.push({ x: this.px + PLAYER_W / 2, y: this.py + PLAYER_H / 2 });
+    if (this.trail.length > 9) this.trail.shift();
+
+    // Pit / ceiling out-of-bounds death
+    if (this.py > this.worldHeight + 45 || this.py < -80) {
+      this.triggerDeath('pit', false);
+      return;
+    }
+
+    // Update trigger zones
+    for (const tz of this.triggers) {
+      if (this.triggeredZoneIds.has(tz.id)) continue;
+      const inZone = this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, tz.x, tz.y, tz.w, tz.h);
+      const when = tz.triggerWhen ?? 'enter';
+
+      let shouldFire = false;
+      if (when === 'enter' || when === 'exit_approach') {
+        shouldFire = inZone;
+      } else if (when === 'jump_over') {
+        shouldFire = inZone && !this.onGround;
+      } else if (when === 'wait') {
+        if (inZone && this.onGround && Math.abs(this.pvx) < 40) {
+          const nextWait = (this.zoneWaitTimers.get(tz.id) ?? 0) + dt;
+          this.zoneWaitTimers.set(tz.id, nextWait);
+          if (nextWait >= (tz.waitSeconds ?? 1.0)) {
+            shouldFire = true;
+          }
+        } else {
+          this.zoneWaitTimers.set(tz.id, 0);
+        }
+      }
+
+      if (shouldFire) {
+        this.triggeredZoneIds.add(tz.id);
+        if (tz.effect !== 'secret_found') {
+          this.totalTrolls += 1;
+        }
+        this.activateTrapGroup(tz.id);
+
+        if (tz.effect === 'reverse_controls') {
+          this.controlsReversed = true;
+          this.reverseTimer = tz.duration ?? 3.5;
+          this.chromaticTimer = 0.22;
+          soundEngine.playControlReverse();
+          this.addShake(6);
+          this.spawnShockwave(this.px + PLAYER_W / 2, this.py + PLAYER_H / 2, '#a855f7', 60);
+          this.showTaunt(tz.message ?? 'কন্ট্রোল উল্টে গেছে!', 2.4);
+        } else if (tz.effect === 'camera_zoom') {
+          this.targetZoom = 1.24;
+          this.cameraZoomTimer = tz.duration ?? 2.5;
+          soundEngine.playTrapActivate();
+          this.showTaunt(tz.message ?? 'জুম বিভ্রাট!', 2.0);
+        } else if (tz.effect === 'jump_counter_trap') {
+          this.showTaunt(tz.message ?? 'হিসাব করে লাফা!', 2.2);
+        } else if (tz.effect === 'surprise_shift') {
+          this.levelTransitionAlpha = 0.72;
+          this.chromaticTimer = 0.38;
+          this.addShake(8);
+          soundEngine.playGlitchTransition();
+          if (tz.message) {
+            this.showTaunt(tz.message, 2.3);
+          }
+        } else if (tz.effect === 'env_shift') {
+          this.envWindX = tz.envWindX ?? 110;
+          this.envEventTimer = tz.duration ?? 3.2;
+          this.envEventLabel = this.envWindX > 0 ? 'দক্ষিণা ঝড় →' : '← উল্টো ঝড়';
+          this.envEventTint = 'rgba(56, 189, 248, 0.07)';
+          soundEngine.playEnvShift();
+          this.addShake(5);
+          this.showTaunt(tz.message ?? 'হঠাৎ আবহাওয়া বদলে গেছে!', 2.3);
+        } else if (tz.effect === 'secret_found') {
+          this.secretsFound += 1;
+          soundEngine.playSecretFound();
+          this.spawnShockwave(this.px + PLAYER_W / 2, this.py + PLAYER_H / 2, '#facc15', 65);
+          this.spawnParticles(this.px + PLAYER_W / 2, this.py + PLAYER_H / 2, '#facc15', 16, 150, 'spark');
+          this.spawnTag(this.px + PLAYER_W / 2, this.py - 20, 'গোপন পথ!', '#facc15');
+          this.showTaunt(tz.message ?? 'গোপন পথ খুঁজে পেয়েছিস!', 2.4);
+        } else if (tz.effect === 'activate_traps' && !tz.silent && tz.message) {
+          this.showTaunt(tz.message, 2.1);
+        }
+        this.pushHud(true);
+      }
+    }
+
+    // Update buttons
+    for (const btn of this.buttons) {
+      if (!btn.pressed && this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, btn.x, btn.y, btn.w, btn.h)) {
+        btn.pressed = true;
+        this.activateTrapGroup(btn.id);
+        if (btn.action === 'open_door') {
+          const door = this.doors.find((d) => d.id === btn.targetId);
+          if (door) door.isOpen = true;
+          soundEngine.playCheckpoint(false);
+          this.spawnShockwave(btn.x + btn.w / 2, btn.y, '#22ff88', 56);
+          this.spawnTag(btn.x + btn.w / 2, btn.y - 14, 'দরজা খুলেছে!', '#22ff88');
+        } else if (btn.action === 'drop_ceiling') {
+          this.totalTrolls += 1;
+          this.chromaticTimer = 0.2;
+          const trap = this.platforms.find((p) => p.id === btn.targetId);
+          if (trap) {
+            trap.falling = true;
+            trap.revealed = true;
+            trap.revealFlash = 0.3;
+          }
+          soundEngine.playTrapActivate();
+          this.addShake(8);
+          this.spawnShockwave(btn.x + btn.w / 2, btn.y, '#ff2e4c', 64);
+          this.spawnTag(btn.x + btn.w / 2, btn.y - 16, 'ভুল বোতাম! 😂', '#ff2e4c');
+        }
+      }
+    }
+
+    // Update checkpoints
+    for (const cp of this.checkpoints) {
+      if (!cp.triggered && this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, cp.x - 14, cp.y - 44, 28, 44)) {
+        cp.triggered = true;
+        if (cp.activatesTriggerId) {
+          this.activateTrapGroup(cp.activatesTriggerId);
+        }
+        if (cp.isTroll) {
+          this.totalTrolls += 1;
+          this.surpriseTimer = 0.7;
+          this.chromaticTimer = cp.surpriseShift ? 0.45 : 0.22;
+          if (cp.surpriseShift) {
+            this.levelTransitionAlpha = 0.85;
+            soundEngine.playGlitchTransition();
+            this.addShake(9);
+            this.showTaunt('লেভেল চেঞ্জ... নাকি আরেকটা ফাঁদ?! 😈', 2.4);
+          } else {
+            soundEngine.playCheckpoint(true);
+            this.addShake(6);
+            this.showTaunt('সবুজ পতাকা দেখলেই বিশ্বাস করতে নেই!', 2.2);
+          }
+          this.spawnShockwave(cp.x, cp.y - 24, '#ff2e4c', 64);
+          this.spawnTag(cp.x, cp.y - 52, cp.surpriseShift ? 'নকল ট্রানজিশন!' : 'নকল চেকপয়েন্ট!', '#ff2e4c');
+          for (const h of this.hazards) {
+            if (h.kind === 'falling_spike' && !h.activateOnTriggerId) {
+              h.falling = true;
+              h.activated = true;
+              h.revealFlash = 0.35;
+            }
+          }
+        } else {
+          devilBrain.recordCheckpoint(true);
+          this.activeSpawn = { x: cp.x - PLAYER_W / 2, y: cp.y - PLAYER_H - 4 };
+          this.checkpointActive = true;
+          soundEngine.playCheckpoint(false);
+          this.spawnShockwave(cp.x, cp.y - 26, '#22ff88', 52);
+          this.spawnParticles(cp.x, cp.y - 26, '#22ff88', 14, 120, 'spark');
+          this.spawnTag(cp.x, cp.y - 52, 'চেকপয়েন্ট সেভ!', '#22ff88');
+          this.pushHud(true);
+        }
+      }
+    }
+
+    // Update hazards in active chunks & check collisions
+    for (const h of this.hazards) {
+      if (!this.isChunkActive(h.chunkMin, h.chunkMax, minActiveChunk, maxActiveChunk)) continue;
+
+      if (h.revealFlash > 0) {
+        h.revealFlash = Math.max(0, h.revealFlash - dt);
+      }
+
+      const aiNode = devilBrain.getTrapNode(h.id);
+      if (aiNode) {
+        h.aiState = aiNode.state;
+      }
+      const radiusBias = clamp(aiNode?.triggerRadiusBias ?? 0, -15, 18);
+      const aiSpeedMult = clamp(aiNode?.speedMultiplier ?? 1, 0.85, 1.25);
+
+      const dist = Math.hypot(
+        this.px + PLAYER_W / 2 - (h.x + h.w / 2),
+        this.py + PLAYER_H / 2 - (h.y + h.h / 2)
+      );
+      const withinY =
+        (h.triggerYMin === undefined || pcy >= h.triggerYMin) &&
+        (h.triggerYMax === undefined || pcy <= h.triggerYMax);
+
+      if (h.kind === 'pop_spike' && !h.popped) {
+        const hitX = h.triggerX !== undefined && this.px + PLAYER_W > h.triggerX;
+        const effectiveRadius = Math.max(48, (h.triggerRadius ?? 85) + radiusBias);
+        const hitDist = h.triggerX === undefined && dist <= effectiveRadius;
+        if (!h.activateOnTriggerId && withinY && (hitX || hitDist)) {
+          if (devilBrain.notifyTrapTriggered(h.id, this.elapsedTime)) {
+            h.popped = true;
+            h.activated = true;
+            h.revealFlash = 0.36;
+            this.totalTrolls += 1;
+            this.surpriseTimer = 0.6;
+            this.addShake(6);
+            devilBrain.recordHazardCue(this.levelTime);
+            soundEngine.playHiddenSpikeErupt();
+            this.spawnShockwave(h.x + h.w / 2, h.y + h.h / 2, '#ff2e4c', 50);
+            this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#ff2e4c', 10, 140, 'spark');
+            this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#a1a1aa', 6, 85, 'smoke');
+            this.spawnTag(h.x + h.w / 2, h.y - 14, 'সারপ্রাইজ!', '#ff2e4c');
+          }
+        }
+      }
+
+      if (h.kind === 'pop_spike' && h.popped && h.popProgress < 1) {
+        h.popProgress = Math.min(1, h.popProgress + dt * 14);
+      }
+
+      if (h.stealth && !h.activated) {
+        const hitX = h.triggerX !== undefined && this.px + PLAYER_W > h.triggerX;
+        const effectiveRadius = h.triggerRadius !== undefined ? Math.max(48, h.triggerRadius + radiusBias) : 0;
+        const hitDist = h.triggerRadius !== undefined && dist <= effectiveRadius;
+        if (!h.activateOnTriggerId && withinY && (hitX || hitDist)) {
+          if (devilBrain.notifyTrapTriggered(h.id, this.elapsedTime)) {
+            h.activated = true;
+            h.revealFlash = 0.4;
+            if (h.kind === 'falling_spike') {
+              h.falling = true;
+            }
+            this.totalTrolls += 1;
+            this.surpriseTimer = 0.55;
+            this.addShake(6);
+            devilBrain.recordHazardCue(this.levelTime);
+            soundEngine.playHiddenSpikeErupt();
+            this.spawnShockwave(h.x + h.w / 2, h.y + h.h / 2, '#ff2e4c', 52);
+            this.spawnParticles(h.x + h.w / 2, h.y + h.h / 2, '#ff2e4c', 12, 155, 'spark');
+            this.spawnTag(h.x + h.w / 2, h.y - 14, 'হঠাৎ ফাঁদ!', '#ff2e4c');
+          }
+        }
+      }
+
+      if (h.stealth && !h.activated) {
+        continue;
+      }
+
+      if (h.kind === 'moving_spike' || h.kind === 'boss_sweeper') {
+        const spd = (h.moveSpeed ?? 150) * aiSpeedMult;
+        const range = h.moveRangeX ?? 120;
+        h.x += h.moveDir * spd * dt;
+        if (h.x > h.origX + range) {
+          h.x = h.origX + range;
+          h.moveDir = -1;
+        } else if (h.x < h.origX) {
+          h.x = h.origX;
+          h.moveDir = 1;
+        }
+      }
+
+      if (h.kind === 'falling_spike') {
+        if (!h.falling && h.triggerX !== undefined && !h.activateOnTriggerId && withinY && this.px + PLAYER_W > h.triggerX) {
+          devilBrain.notifyTrapTriggered(h.id, this.elapsedTime);
+          devilBrain.recordHazardCue(this.levelTime);
+          h.falling = true;
+          h.activated = true;
+          h.revealFlash = 0.35;
+          soundEngine.playTrapActivate();
+          this.spawnParticles(h.x + h.w / 2, h.y + h.h / 2, '#ff2e4c', 8, 110, 'spark');
+        }
+        if (h.falling) {
+          h.fallVy += 1050 * dt;
+          h.y += h.fallVy * dt;
+        }
+      }
+
+      if (h.kind === 'fake_spike') {
+        if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, h.x, h.y, h.w, h.h) && !this.triggeredZoneIds.has(h.id)) {
+          this.triggeredZoneIds.add(h.id);
+          this.spawnTag(h.x + h.w / 2, h.y - 14, 'নকল কাঁটা! নিরাপদ!', '#22ff88');
+        }
+        continue;
+      }
+
+      if (h.kind === 'pop_spike' && h.popProgress < 0.35) {
+        continue;
+      }
+
+      const padX = 5;
+      const padY = 4;
+      if (
+        this.aabb(
+          this.px + 2,
+          this.py + 2,
+          PLAYER_W - 4,
+          PLAYER_H - 4,
+          h.x + padX,
+          h.y + padY,
+          Math.max(4, h.w - padX * 2),
+          Math.max(4, h.h - padY)
+        )
+      ) {
+        const deathReason: DeathReason =
+          h.kind === 'boss_sweeper'
+            ? 'boss'
+            : h.kind === 'pop_spike' || h.stealth
+              ? 'hidden_trap'
+              : 'spike';
+        this.triggerDeath(deathReason);
+        return;
+      }
+    }
+
+    // Update doors
+    for (const door of this.doors) {
+      const dist = Math.hypot(
+        this.px + PLAYER_W / 2 - (door.x + door.w / 2),
+        this.py + PLAYER_H / 2 - (door.y + door.h / 2)
+      );
+
+      if (door.triggersOnApproachId && dist < 118 && !this.triggeredZoneIds.has(`door_${door.id}`)) {
+        this.triggeredZoneIds.add(`door_${door.id}`);
+        this.activateTrapGroup(door.triggersOnApproachId);
+      }
+
+      if (this.currentLevel.cameraZoomOnApproach && dist < 120 && this.cameraZoomTimer <= 0) {
+        this.targetZoom = 1.16;
+        this.cameraZoomTimer = 1.2;
+      }
+
+      if (door.evadesApproach && door.evadeOffsets && door.evadeCount < door.evadeOffsets.length) {
+        if (dist < 78) {
+          const nextPos = door.evadeOffsets[door.evadeCount];
+          door.evadeCount += 1;
+          this.chromaticTimer = 0.16;
+          this.spawnShockwave(door.x + door.w / 2, door.y + door.h / 2, '#a855f7', 58);
+          this.spawnParticles(door.x + door.w / 2, door.y + door.h / 2, '#9d4edd', 16, 160, 'spark');
+          door.x = nextPos.x;
+          door.y = nextPos.y;
+          this.totalTrolls += 1;
+          this.addShake(6);
+          soundEngine.playTrapActivate();
+          this.spawnTag(door.x + door.w / 2, door.y - 16, 'ধরতে পারলি না! 😂', '#a855f7');
+          this.showTaunt('দরজাটা তোকে দেখে পালাল!', 2.0);
+          continue;
+        }
+      }
+
+      if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, door.x + 4, door.y + 4, door.w - 8, door.h - 4)) {
+        if (!door.isOpen) {
+          this.spawnTag(door.x + door.w / 2, door.y - 16, 'তালাবদ্ধ! সুইচ খোঁজ!', '#f59e0b');
+          continue;
+        }
+
+        if (door.isFake) {
+          soundEngine.playFakeDoor();
+          this.triggerDeath('fake_door');
+          return;
+        }
+
+        if (door.isFinalPhase1Door) {
+          this.paused = true;
+          soundEngine.playFakeVictoryGlitch();
+          this.callbacks.onFakeVictoryTrigger();
+          return;
+        }
+
+        if (this.currentLevel.id === 20 && this.isPhase2) {
+          devilBrain.finalizeRound(true, this.levelTime, this.deathsThisLevel);
+          soundEngine.playFinalVictory();
+          this.victoryPoseActive = true;
+          this.victoryPoseTimer = 0.55;
+          this.pendingWinData = { levelId: 20, roast: '', isFinal: true };
+          this.spawnShockwave(this.px + PLAYER_W / 2, this.py + PLAYER_H / 2, '#22ff88', 75);
+          this.spawnParticles(this.px + PLAYER_W / 2, this.py + PLAYER_H / 2, '#22ff88', 22, 190, 'spark');
+        } else {
+          devilBrain.finalizeRound(true, this.levelTime, this.deathsThisLevel);
+          soundEngine.playLevelClear();
+          const roast = trollDeck.getLevelClearRoast(this.playerName);
+          this.victoryPoseActive = true;
+          this.victoryPoseTimer = 0.55;
+          this.pendingWinData = { levelId: this.currentLevel.id, roast, isFinal: false };
+          this.spawnShockwave(this.px + PLAYER_W / 2, this.py + PLAYER_H / 2, '#22ff88', 65);
+          this.spawnParticles(this.px + PLAYER_W / 2, this.py + PLAYER_H / 2, '#22ff88', 18, 170, 'spark');
+        }
+        return;
+      }
+    }
+
+    if (this.elapsedTime - this.lastHudPush > 0.12) {
+      this.pushHud(false);
+    }
+  }
+
+  private activateTrapGroup(triggerId: string): void {
+    for (const plat of this.platforms) {
+      if (plat.broken) continue;
+
+      if (plat.activateOnTriggerId === triggerId && !plat.active) {
+        plat.active = true;
+        plat.revealed = true;
+        plat.revealFlash = 0.38;
+        this.spawnShockwave(plat.x + plat.w / 2, plat.y + plat.h / 2, '#a855f7', 52);
+        this.spawnParticles(plat.x + plat.w / 2, plat.y + plat.h / 2, '#a855f7', 12, 130, 'spark');
+        soundEngine.playWallSlam();
+      }
+
+      if (plat.appearOnTriggerId === triggerId && !plat.revealed) {
+        plat.revealed = true;
+        plat.active = true;
+        plat.revealFlash = 0.42;
+        if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, plat.x, plat.y, plat.w, plat.h)) {
+          const playerMid = this.px + PLAYER_W / 2;
+          const platMid = plat.x + plat.w / 2;
+          this.px = playerMid < platMid ? plat.x - PLAYER_W : plat.x + plat.w;
+        }
+        this.totalTrolls += 1;
+        this.surpriseTimer = 0.55;
+        this.addShake(6);
+        soundEngine.playWallSlam();
+        this.spawnShockwave(plat.x + plat.w / 2, plat.y + plat.h / 2, '#ff2e4c', 54);
+        this.spawnParticles(plat.x + plat.w / 2, plat.y + plat.h / 2, '#ff2e4c', 14, 150, 'spark');
+        this.spawnTag(plat.x + plat.w / 2, plat.y - 12, 'দেয়াল হাজির!', '#ff2e4c');
+      }
+
+      if (plat.openOnTriggerId === triggerId && !plat.crumbling) {
+        plat.crumbling = true;
+        plat.revealed = true;
+        plat.revealFlash = 0.32;
+        plat.crumbleTimer = 0.08;
+        this.totalTrolls += 1;
+        this.addShake(5);
+        soundEngine.playFloorBreak();
+        this.spawnParticles(plat.x + plat.w / 2, plat.y, '#ff2e4c', 10, 120, 'debris');
+        this.spawnTag(plat.x + plat.w / 2, plat.y - 12, 'গর্ত খুলছে!', '#ff2e4c');
+      }
+    }
+
+    for (const h of this.hazards) {
+      if (h.activateOnTriggerId !== triggerId) continue;
+      if (h.kind === 'pop_spike' && !h.popped) {
+        h.popped = true;
+        h.activated = true;
+        h.revealFlash = 0.38;
+        this.totalTrolls += 1;
+        this.surpriseTimer = 0.6;
+        this.addShake(6);
+        soundEngine.playHiddenSpikeErupt();
+        this.spawnShockwave(h.x + h.w / 2, h.y + h.h / 2, '#ff2e4c', 52);
+        this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#ff2e4c', 12, 145, 'spark');
+        this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#a1a1aa', 6, 90, 'smoke');
+        this.spawnTag(h.x + h.w / 2, h.y - 14, 'সারপ্রাইজ!', '#ff2e4c');
+      } else if (!h.activated) {
+        h.activated = true;
+        h.revealFlash = 0.4;
+        if (h.kind === 'falling_spike') {
+          h.falling = true;
+        }
+        this.totalTrolls += 1;
+        this.surpriseTimer = 0.55;
+        this.addShake(6);
+        soundEngine.playHiddenSpikeErupt();
+        this.spawnShockwave(h.x + h.w / 2, h.y + h.h / 2, '#ff2e4c', 56);
+        this.spawnParticles(h.x + h.w / 2, h.y + h.h / 2, '#ff2e4c', 14, 155, 'spark');
+        this.spawnTag(h.x + h.w / 2, h.y - 14, 'পেছনে ফাঁদ!', '#ff2e4c');
+      }
+    }
+  }
+
+  private onRepeatedJumpPrank(): void {
+    this.totalTrolls += 1;
+    let reacted = false;
+    for (const h of this.hazards) {
+      if (h.kind === 'moving_spike' || h.kind === 'boss_sweeper') {
+        h.moveSpeed = (h.moveSpeed ?? 150) * 1.25;
+        reacted = true;
+      }
+    }
+    if (reacted || this.triggeredZoneIds.has('tz_jump')) {
+      soundEngine.playTrapActivate();
+      this.addShake(4);
+      this.spawnTag(this.px + PLAYER_W / 2, this.py - 16, 'একই জায়গায় লাফাস না!', '#f59e0b');
+      this.showTaunt('গেম তোর লাফের ছন্দ ধরে ফেলেছে!', 2.0);
+    }
+  }
+
+  getAIDebugSnapshot(): AIDebugSnapshot {
+    return devilBrain.getDebugSnapshot();
+  }
+
+  private pushHud(force: boolean): void {
+    if (!force && this.elapsedTime - this.lastHudPush < 0.1) return;
+    this.lastHudPush = this.elapsedTime;
+    const theme = this.getCurrentTheme();
+    const tier = getDifficultyTier(this.currentLevel.id);
+    this.callbacks.onHudUpdate({
+      levelId: this.currentLevel.id,
+      levelTitle: this.currentLevel.title,
+      levelSubtitle: this.currentLevel.subtitle,
+      worldNameBn: theme.nameBn,
+      difficultyNameBn: tier.nameBn,
+      difficultyColor: tier.color,
+      personalityLabel: this.currentLevel.personality ?? 'ট্রল',
+      deathsThisLevel: this.deathsThisLevel,
+      totalDeaths: this.totalDeaths,
+      totalTrolls: this.totalTrolls,
+      controlsReversed: this.controlsReversed,
+      reverseTimeLeft: Math.max(0, this.reverseTimer),
+      gravityInverted: this.gravityScale < 0,
+      checkpointActive: this.checkpointActive,
+      activeTaunt: this.activeTaunt,
+      envEventLabel: this.envEventLabel,
+      isPhase2: this.isPhase2,
+      progressPct: this.computeProgressPct(),
+      secretsFound: this.secretsFound,
+    });
+  }
+
+  private aabb(
+    ax: number,
+    ay: number,
+    aw: number,
+    ah: number,
+    bx: number,
+    by: number,
+    bw: number,
+    bh: number
+  ): boolean {
+    return ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by;
+  }
+
+  private computeAnimState(): CharacterAnimState {
+    if (this.frozenForDeath) return 'defeat';
+    if (this.victoryPoseActive) return 'victory';
+    if (this.surpriseTimer > 0) return 'trapped';
+    if (!this.onGround) {
+      const goingUp = this.gravityScale > 0 ? this.pvy < 0 : this.pvy > 0;
+      return goingUp ? 'jump' : 'fall';
+    }
+    if (this.landAnimTimer > 0) return 'land';
+
+    const keyAxis = (this.keysHeld.right ? 1 : 0) - (this.keysHeld.left ? 1 : 0);
+    const rawAxis = keyAxis !== 0 ? keyAxis : this.touchAxisX;
+    const moveAxis = this.controlsReversed ? -rawAxis : rawAxis;
+    const moveDir = Math.abs(moveAxis) > 0.05 ? Math.sign(moveAxis) : 0;
+
+    if (moveDir !== 0 && Math.abs(this.pvx) > 45 && Math.sign(this.pvx) !== moveDir) {
+      return 'slide';
+    }
+    if (Math.abs(this.pvx) > 190) return 'run';
+    if (Math.abs(this.pvx) > 16) return 'walk';
+    return 'idle';
+  }
+
+  private render(): void {
+    const theme = this.getCurrentTheme();
+    const sx = (Math.random() - 0.5) * 2 * this.shakeMagnitude;
+    const sy = (Math.random() - 0.5) * 2 * this.shakeMagnitude;
+
+    renderGameFrame(this.ctx, {
+      time: this.elapsedTime,
+      theme,
+      graphics: this.graphics,
+      worldWidth: this.worldWidth,
+      worldHeight: this.worldHeight,
+      camX: this.camX,
+      camY: this.camY,
+      cameraZoom: this.cameraZoom,
+      shakeX: sx,
+      shakeY: sy,
+      chromaticTimer: this.chromaticTimer,
+      levelTransitionAlpha: this.levelTransitionAlpha,
+      envWindX: this.envWindX,
+      envEventTint: this.envEventTint,
+      player: {
+        x: this.px,
+        y: this.py,
+        w: PLAYER_W,
+        h: PLAYER_H,
+        vx: this.pvx,
+        vy: this.pvy,
+        onGround: this.onGround,
+        facing: this.facing,
+        scaleX: this.scaleX,
+        scaleY: this.scaleY,
+        gravityScale: this.gravityScale,
+        controlsReversed: this.controlsReversed,
+        runCycle: this.runCycle,
+        frozenForDeath: this.frozenForDeath,
+        deathAnimTimer: this.deathAnimTimer,
+        scarfPoints: this.scarfPoints,
+        trail: this.trail,
+        isSurprised: this.surpriseTimer > 0 || (!this.onGround && Math.abs(this.pvy) > 480),
+        animState: this.computeAnimState(),
+      },
+      platforms: this.platforms,
+      hazards: this.hazards,
+      doors: this.doors,
+      checkpoints: this.checkpoints,
+      gravityZones: this.gravityZones,
+      buttons: this.buttons,
+      idleAnvil: this.idleAnvil,
+      particles: this.particles,
+      shockwaves: this.shockwaves,
+      floatingTags: this.floatingTags,
+      bgMotes: this.bgMotes,
+    });
+  }
+}

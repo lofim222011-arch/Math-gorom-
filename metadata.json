@@ -1,0 +1,6 @@
+{
+  "name": "মাথা গরম (MATHA GOROM)",
+  "description": "তোর ধৈর্যের শেষ পরীক্ষা — An unpredictable, hilariously frustrating 2D Bengali troll platformer game.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="42%" r="65%">
+      <stop offset="0%" stop-color="#26103a" />
+      <stop offset="55%" stop-color="#0d0a16" />
+      <stop offset="100%" stop-color="#06060a" />
+    </radialGradient>
+    <linearGradient id="crown" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ff2e4c" />
+      <stop offset="50%" stop-color="#e879f9" />
+      <stop offset="100%" stop-color="#22ff88" />
+    </linearGradient>
+    <linearGradient id="hood" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#2a243f" />
+      <stop offset="100%" stop-color="#13101f" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#bg)" />
+  <circle cx="256" cy="256" r="196" fill="none" stroke="rgba(255,46,76,0.28)" stroke-width="6" />
+  <!-- Devil Spike Crown -->
+  <path d="M136 178 L174 106 L216 164 L256 88 L296 164 L338 106 L376 178 Z" fill="url(#crown)" />
+  <!-- Character Hooded Head -->
+  <rect x="148" y="184" width="216" height="196" rx="48" fill="url(#hood)" stroke="#a855f7" stroke-width="6" />
+  <!-- Visor Band -->
+  <rect x="172" y="236" width="168" height="64" rx="22" fill="#07070d" stroke="rgba(255,255,255,0.16)" stroke-width="3" />
+  <!-- Angry Glowing Eyes -->
+  <path d="M196 254 L238 266 L232 284 L194 276 Z" fill="#ff2e4c" />
+  <path d="M316 254 L274 266 L280 284 L318 276 Z" fill="#22ff88" />
+  <!-- Flowing Scarf Accent -->
+  <path d="M168 352 Q256 382 344 352 L364 394 Q256 426 148 394 Z" fill="#ff2e4c" />
+</svg>

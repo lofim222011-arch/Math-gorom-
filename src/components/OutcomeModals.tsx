@@ -1,0 +1,269 @@
+import { useEffect, useState } from 'react';
+import { RotateCcw, Trophy, ArrowRight, Infinity as InfinityIcon } from 'lucide-react';
+import type { DeathEventPayload, PlayerProgress } from '../game/types';
+
+interface DeathTrollOverlayProps {
+  death: DeathEventPayload;
+  deathsThisLevel: number;
+  onRespawn: () => void;
+}
+
+export function DeathTrollOverlay({
+  death,
+  deathsThisLevel,
+  onRespawn,
+}: DeathTrollOverlayProps) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      if (document.activeElement?.tagName === 'BUTTON' && (e.key === ' ' || e.key === 'Enter')) return;
+      if (e.key === ' ' || e.key === 'Enter' || e.key === 'r' || e.key === 'R') {
+        e.preventDefault();
+        onRespawn();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [onRespawn]);
+
+  return (
+    <div
+      onClick={onRespawn}
+      className="fixed inset-0 z-30 bg-black/55 backdrop-blur-sm flex items-center justify-center p-4 cursor-pointer"
+    >
+      <div
+        onClick={(e) => {
+          e.stopPropagation();
+          onRespawn();
+        }}
+        className="relative w-full max-w-md rounded-2xl glass-panel border border-[#ff2e4c]/55 p-6 text-center animate-liquid-enter overflow-hidden"
+      >
+        <div
+          className="pointer-events-none absolute -top-12 left-1/2 -translate-x-1/2 w-56 h-24 rounded-full bg-[#ff2e4c]/25 blur-2xl"
+          aria-hidden="true"
+        />
+        <p className="relative text-xs font-mono-tabular text-[#ff2e4c] font-bold">
+          মৃত্যু #{deathsThisLevel}
+        </p>
+        <h3 className="relative text-xl sm:text-2xl font-bold text-white mt-2 leading-snug text-balance">
+          {death.trollMessage}
+        </h3>
+        <button
+          type="button"
+          onClick={onRespawn}
+          className="relative mt-5 inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-gradient-to-r from-[#ff2e4c] to-[#d91b5c] hover:from-[#ff4560] hover:to-[#eb286b] active:scale-[0.98] text-white font-bold text-sm border border-white/15 transition-all cursor-pointer whitespace-nowrap"
+        >
+          <RotateCcw className="w-4 h-4" />
+          <span>আবার চেষ্টা কর (Space)</span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
+interface LevelClearOverlayProps {
+  levelId: number;
+  worldNameBn: string;
+  difficultyNameBn: string;
+  roastMessage: string;
+  deathsThisLevel: number;
+  secretsFound: number;
+  onNextLevel: () => void;
+}
+
+export function LevelClearOverlay({
+  levelId,
+  worldNameBn,
+  difficultyNameBn,
+  roastMessage,
+  deathsThisLevel,
+  secretsFound,
+  onNextLevel,
+}: LevelClearOverlayProps) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      if (document.activeElement?.tagName === 'BUTTON') return;
+      if (e.key === ' ' || e.key === 'Enter') {
+        e.preventDefault();
+        onNextLevel();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onNextLevel]);
+
+  return (
+    <div className="fixed inset-0 z-30 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
+      <div className="relative w-full max-w-md rounded-2xl glass-panel border border-[#22ff88]/50 p-6 sm:p-7 text-center animate-liquid-enter overflow-hidden">
+        <div
+          className="pointer-events-none absolute -top-14 left-1/2 -translate-x-1/2 w-56 h-24 rounded-full bg-[#22ff88]/20 blur-2xl"
+          aria-hidden="true"
+        />
+        <p className="relative text-xs font-mono-tabular text-[#22ff88] font-bold">
+          লেভেল {levelId} সম্পন্ন · {worldNameBn} · {difficultyNameBn}
+        </p>
+        <h3 className="relative text-xl sm:text-2xl font-bold text-white mt-2 leading-snug text-balance">
+          {roastMessage}
+        </h3>
+        <p className="relative text-xs text-zinc-400 font-mono-tabular mt-2">
+          মৃত্যু: {deathsThisLevel}
+          {secretsFound > 0 ? ` · গোপন পথ: ${secretsFound}` : ''}
+        </p>
+        <button
+          type="button"
+          onClick={onNextLevel}
+          className="relative mt-5 inline-flex items-center justify-center gap-2 px-7 py-3.5 rounded-xl bg-[#22ff88] hover:bg-[#4aff9e] active:scale-[0.98] text-[#08080c] font-extrabold text-base transition-all cursor-pointer whitespace-nowrap"
+        >
+          <span>পরের লেভেল ({levelId + 1})</span>
+          <ArrowRight className="w-4 h-4" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+interface FakeVictoryOverlayProps {
+  onStartPhase2: () => void;
+}
+
+export function FakeVictoryOverlay({ onStartPhase2 }: FakeVictoryOverlayProps) {
+  const [glitched, setGlitched] = useState(false);
+
+  useEffect(() => {
+    const t1 = window.setTimeout(() => setGlitched(true), 2100);
+    const t2 = window.setTimeout(() => onStartPhase2(), 4600);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [onStartPhase2]);
+
+  return (
+    <div className="fixed inset-0 z-50 bg-[#06060a]/90 backdrop-blur-lg flex items-center justify-center p-5 text-center">
+      <div
+        className={`w-full max-w-lg rounded-2xl p-8 border transition-colors duration-300 ${
+          glitched
+            ? 'glass-panel border-[#ff2e4c] animate-glitch-shake'
+            : 'glass-panel border-[#22ff88]/60 animate-liquid-enter'
+        }`}
+      >
+        {!glitched ? (
+          <>
+            <Trophy className="w-12 h-12 text-[#22ff88] mx-auto" />
+            <h2 className="text-2xl sm:text-3xl font-bold text-white mt-4 text-balance">
+              অভিনন্দন! তুই প্রায় জিতে গেছিস...
+            </h2>
+            <p className="text-sm text-[#22ff88] mt-2">
+              সব লেভেল শেষ করার জন্য প্রস্তুত হ...
+            </p>
+          </>
+        ) : (
+          <>
+            <h2 className="text-2xl sm:text-3xl font-extrabold text-[#ff2e4c] text-balance">
+              হা হা! এত সহজে ছেড়ে দেব ভেবেছিলি?
+            </h2>
+            <p className="text-base text-zinc-200 mt-3">
+              আসল শেষ পরীক্ষা এখনো বাকি! প্রস্তুত থাক...
+            </p>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+interface FinalVictoryModalProps {
+  playerName: string;
+  progress: PlayerProgress;
+  runDeaths: number;
+  onContinueInfinite: () => void;
+  onPlayAgain: () => void;
+  onLevelSelect: () => void;
+  onMainMenu: () => void;
+}
+
+export function FinalVictoryModal({
+  playerName,
+  progress,
+  runDeaths,
+  onContinueInfinite,
+  onPlayAgain,
+  onLevelSelect,
+  onMainMenu,
+}: FinalVictoryModalProps) {
+  return (
+    <div className="fixed inset-0 z-50 bg-[#06060a]/88 backdrop-blur-lg flex items-center justify-center p-4">
+      <div className="relative w-full max-w-lg rounded-2xl glass-panel border border-[#22ff88]/55 p-6 sm:p-8 text-center animate-liquid-enter overflow-hidden">
+        <div
+          className="pointer-events-none absolute -top-20 left-1/2 -translate-x-1/2 w-64 h-36 rounded-full bg-[#22ff88]/20 blur-3xl"
+          aria-hidden="true"
+        />
+        <div className="relative w-14 h-14 rounded-2xl bg-[#22ff88]/15 border border-[#22ff88]/40 flex items-center justify-center mx-auto">
+          <Trophy className="w-7 h-7 text-[#22ff88]" />
+        </div>
+
+        <h2 className="relative text-2xl sm:text-3xl font-extrabold text-white mt-4 text-balance">
+          বস জয় করলি, <span className="text-[#22ff88]">{playerName}</span>!
+        </h2>
+        <p className="relative text-sm sm:text-base text-zinc-300 mt-2">
+          অবিশ্বাস্য! প্রথম ২০টি লেভেলের সব ফাঁদ পেরিয়েছিস—কিন্তু আসল <strong className="text-[#a855f7]">অনন্ত জগৎ (লেভেল ২১+)</strong> এখন খোলা!
+        </p>
+
+        <div className="relative mt-5 grid grid-cols-3 gap-3 text-center">
+          <div className="rounded-xl glass-subcard p-3 border border-white/10">
+            <p className="text-xs text-zinc-400">এই রানের মৃত্যু</p>
+            <p className="text-xl font-bold font-mono-tabular text-[#ff2e4c] mt-1">{runDeaths}</p>
+          </div>
+          <div className="rounded-xl glass-subcard p-3 border border-white/10">
+            <p className="text-xs text-zinc-400">মোট মৃত্যু</p>
+            <p className="text-xl font-bold font-mono-tabular text-white mt-1">{progress.totalDeaths}</p>
+          </div>
+          <div className="rounded-xl glass-subcard p-3 border border-white/10">
+            <p className="text-xs text-zinc-400">ফাঁদ ট্রিগার</p>
+            <p className="text-xl font-bold font-mono-tabular text-[#a855f7] mt-1">
+              {progress.totalTrollsTriggered}
+            </p>
+          </div>
+        </div>
+
+        <div className="relative mt-6 flex flex-col gap-2.5">
+          <button
+            type="button"
+            onClick={onContinueInfinite}
+            className="w-full py-3.5 px-5 rounded-xl bg-[#22ff88] hover:bg-[#4aff9e] active:scale-[0.98] text-[#08080c] font-extrabold text-base flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap"
+          >
+            <InfinityIcon className="w-5 h-5" />
+            <span>অনন্ত মোড চালাও (লেভেল ২১+)</span>
+          </button>
+
+          <div className="flex flex-col sm:flex-row gap-2.5">
+            <button
+              type="button"
+              onClick={onLevelSelect}
+              className="flex-1 py-3 px-4 rounded-xl glass-subcard hover:bg-white/10 border border-white/10 text-white font-semibold text-sm transition-colors cursor-pointer whitespace-nowrap"
+            >
+              ওয়ার্ল্ড ম্যাপ
+            </button>
+            <button
+              type="button"
+              onClick={onPlayAgain}
+              className="flex-1 py-3 px-4 rounded-xl glass-subcard hover:bg-white/10 border border-white/10 text-zinc-200 font-semibold text-sm transition-colors cursor-pointer whitespace-nowrap"
+            >
+              লেভেল ১ থেকে
+            </button>
+            <button
+              type="button"
+              onClick={onMainMenu}
+              className="py-3 px-4 rounded-xl bg-transparent hover:bg-white/5 text-zinc-400 hover:text-white font-medium text-sm transition-colors cursor-pointer whitespace-nowrap"
+            >
+              মেনু
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

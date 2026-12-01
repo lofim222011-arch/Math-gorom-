@@ -1,0 +1,162 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Bricolage Grotesque', 'Hind Siliguri', system-ui, sans-serif;
+    --font-body: 'Hind Siliguri', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #06060a;
+    font-family: var(--font-body);
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Liquid Glass Surface Helpers (used on menus & modals, never over live active canvas HUD) */
+.glass-panel {
+  background: linear-gradient(
+    145deg,
+    rgba(22, 22, 34, 0.84) 0%,
+    rgba(11, 11, 18, 0.92) 100%
+  );
+  backdrop-filter: blur(22px) saturate(135%);
+  -webkit-backdrop-filter: blur(22px) saturate(135%);
+  box-shadow:
+    0 24px 64px rgba(0, 0, 0, 0.72),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.glass-subcard {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.05) 0%,
+    rgba(255, 255, 255, 0.015) 100%
+  );
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+
+@keyframes slowPan {
+  0% {
+    transform: scale(1.04) translate3d(0px, 0px, 0);
+  }
+  50% {
+    transform: scale(1.1) translate3d(-16px, -8px, 0);
+  }
+  100% {
+    transform: scale(1.04) translate3d(0px, 0px, 0);
+  }
+}
+
+@keyframes pulseGlowRed {
+  0%, 100% {
+    box-shadow: 0 0 22px rgba(255, 46, 76, 0.42), 0 0 44px rgba(157, 78, 221, 0.2);
+  }
+  50% {
+    box-shadow: 0 0 34px rgba(255, 46, 76, 0.68), 0 0 64px rgba(157, 78, 221, 0.36);
+  }
+}
+
+@keyframes liquidEnter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes logoGlitch {
+  0%, 91%, 100% {
+    transform: translate3d(0, 0, 0);
+    filter: drop-shadow(0 0 18px rgba(255, 46, 76, 0.45));
+  }
+  92% {
+    transform: translate3d(-3px, 1px, 0);
+    filter: drop-shadow(3px 0 0 rgba(34, 255, 136, 0.7)) drop-shadow(-3px 0 0 rgba(255, 46, 76, 0.8));
+  }
+  94% {
+    transform: translate3d(3px, -1px, 0);
+    filter: drop-shadow(-2px 0 0 rgba(168, 85, 247, 0.8));
+  }
+  96% {
+    transform: translate3d(-1px, 0, 0);
+  }
+}
+
+@keyframes glitchShake {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  20% { transform: translate3d(-5px, 2px, 0); }
+  40% { transform: translate3d(5px, -2px, 0); }
+  60% { transform: translate3d(-4px, -1px, 0); }
+  80% { transform: translate3d(4px, 2px, 0); }
+}
+
+@keyframes ambientDrift {
+  0%, 100% {
+    opacity: 0.45;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    opacity: 0.75;
+    transform: translate3d(18px, -12px, 0) scale(1.08);
+  }
+}
+
+.animate-slow-pan {
+  animation: slowPan 24s ease-in-out infinite;
+}
+
+.animate-glow-red {
+  animation: pulseGlowRed 2.6s ease-in-out infinite;
+}
+
+.animate-liquid-enter {
+  animation: liquidEnter 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-logo-glitch {
+  animation: logoGlitch 5.5s ease-in-out infinite;
+}
+
+.animate-glitch-shake {
+  animation: glitchShake 320ms ease-in-out infinite;
+}
+
+.animate-ambient-drift {
+  animation: ambientDrift 9s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-slow-pan,
+  .animate-glow-red,
+  .animate-logo-glitch,
+  .animate-glitch-shake,
+  .animate-ambient-drift {
+    animation: none !important;
+  }
+  .animate-liquid-enter {
+    animation-duration: 1ms !important;
+  }
+}
