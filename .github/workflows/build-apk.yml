@@ -27,24 +27,109 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Setup Android SDK & Accept Licenses
+        shell: bash
+        run: |
+          set -e
+          echo "=== Diagnostics: Environment ==="
+          node -v
+          npm -v
+          java -version
 
-      - name: Accept Android SDK licenses
-        run: yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT" ]; then
+            SDK_ROOT="$HOME/android-sdk"
+            mkdir -p "$SDK_ROOT"
+          fi
+
+          download_latest_cmdline_tools() {
+            echo "Downloading official Android Command-line Tools (latest)..."
+            TMP_ZIP="/tmp/cmdline-tools.zip"
+            TMP_DIR="/tmp/cmdline-tools-extract"
+            curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-16111833_latest.zip" -o "$TMP_ZIP"
+            rm -rf "$TMP_DIR"
+            unzip -q "$TMP_ZIP" -d "$TMP_DIR"
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            rm -rf "$SDK_ROOT/cmdline-tools/latest"
+            mv "$TMP_DIR/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            rm -rf "$TMP_ZIP" "$TMP_DIR"
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            chmod +x "$SDKMANAGER"
+          }
+
+          install_sdk_packages() {
+            echo "Using sdkmanager: $SDKMANAGER"
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" --version
+
+            # Disable pipefail so `yes` receiving SIGPIPE after sdkmanager exits does not fail the step
+            set +o pipefail
+            echo "=== Accepting all Android SDK licenses ==="
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses
+
+            echo "=== Installing required Android SDK packages (API 37.0 / Build-Tools 37.0.0) ==="
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+              "platform-tools" \
+              "platforms;android-37.0" \
+              "build-tools;37.0.0"
+
+            # Re-run license check to guarantee every newly installed package license is stored
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses
+            set -o pipefail
+          }
+
+          # Locate preinstalled sdkmanager first to avoid unnecessary downloads/version mismatches
+          SDKMANAGER=""
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            FOUND_SM=$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name "sdkmanager" 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$FOUND_SM" ] && [ -x "$FOUND_SM" ]; then
+              SDKMANAGER="$FOUND_SM"
+            fi
+          fi
+
+          if [ -z "$SDKMANAGER" ]; then
+            download_latest_cmdline_tools
+            install_sdk_packages
+          else
+            chmod +x "$SDKMANAGER"
+            if ! install_sdk_packages; then
+              echo "Preinstalled sdkmanager failed; upgrading to latest Android Command-line Tools and retrying..."
+              download_latest_cmdline_tools
+              install_sdk_packages
+            fi
+          fi
+
+          echo "=== Accepted License Files ==="
+          ls -la "$SDK_ROOT/licenses"
+          echo "=== Installed SDK Packages ==="
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list_installed
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
 
       - name: Install npm dependencies
         run: npm install
 
+      - name: Verify TypeScript & Capacitor CLI
+        run: |
+          npm run lint
+          npx cap --version
+
       - name: Build web app
         run: npm run build
 
-      - name: Generate Android project and sync assets
+      - name: Generate Android project and sync Capacitor assets
         run: |
           if [ ! -d "android" ]; then
             npx cap add android
           fi
           npx cap sync android
+          printf "sdk.dir=%s\n" "$ANDROID_HOME" > android/local.properties
+          echo "=== Generated android/local.properties ==="
+          cat android/local.properties
 
       - name: Configure landscape orientation and app icon
         run: |
@@ -52,27 +137,41 @@ jobs:
           if ! grep -q 'android:screenOrientation' "$MANIFEST"; then
             sed -i 's/<activity/<activity android:screenOrientation="sensorLandscape"/' "$MANIFEST"
           fi
+          python3 -c "import xml.etree.ElementTree as ET; ET.parse('$MANIFEST')"
+
+          ICON_BG="android/app/src/main/res/values/ic_launcher_background.xml"
+          if [ -f "$ICON_BG" ]; then
+            sed -i 's/#FFFFFF/#06060a/g' "$ICON_BG"
+          fi
+
           for density in mdpi hdpi xhdpi xxhdpi xxxhdpi; do
             dir="android/app/src/main/res/mipmap-$density"
             if [ -d "$dir" ]; then
               cp -f public/pwa-192x192.png "$dir/ic_launcher.png"
               cp -f public/pwa-192x192.png "$dir/ic_launcher_round.png"
-              cp -f public/pwa-512x512.png "$dir/ic_launcher_foreground.png"
+              cp -f public/pwa-maskable-512x512.png "$dir/ic_launcher_foreground.png"
             fi
           done
 
-      - name: Build Debug APK
+      - name: Build Debug APK with Gradle
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew --version
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
-      - name: Prepare APK artifact
-        run: cp android/app/build/outputs/apk/debug/app-debug.apk MathaGorom.apk
+      - name: Verify and prepare APK artifact
+        run: |
+          APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK_PATH"
+          unzip -tq "$APK_PATH"
+          cp "$APK_PATH" MathaGorom.apk
+          ls -lh MathaGorom.apk
 
       - name: Upload MathaGorom.apk
         uses: actions/upload-artifact@v4
         with:
           name: MathaGorom-APK
           path: MathaGorom.apk
+          if-no-files-found: error
           retention-days: 30
