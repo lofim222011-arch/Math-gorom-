@@ -70,6 +70,14 @@ function buildOfflineContextualLine(
     });
   }
 
+  if (ctx.victoryStyle === 'royal_crimson' || ctx.victoryStyle === 'legendary_victory') {
+    candidates.push({
+      message: `${name}, রাজকীয় স্টাইলে লেভেল ${ctx.levelId} পার করলি! ${timeStr}-এ এমন বিরল জয় দেখে তো আমিও থতমত খেয়ে গেলাম!`,
+      emotion: 'victory',
+      humorStyle: 'proud_frenemy',
+    });
+  }
+
   if (ctx.isNewBestTime) {
     candidates.push({
       message: `${name}! ${timeStr}-এ লেভেল ${ctx.levelId}-এর নতুন রেকর্ড গড়লি—কিন্তু অহংকার করিস না, পরের ফাঁদগুলো তোর জন্য তৈরি!`,
@@ -140,6 +148,8 @@ export class MessageGenerationEngine {
             totalDeaths: ctx.totalDeaths,
             secretsFound: ctx.secretsFound,
             isNewBestTime: ctx.isNewBestTime,
+            victoryStyle: ctx.victoryStyle,
+            isRareVictory: ctx.isRareVictory,
             playstyle: ctx.playstyle,
             paceAssessment: ctx.paceAssessment,
             trapTypesEncountered: ctx.trapTypesEncountered,

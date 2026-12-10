@@ -84,6 +84,7 @@ const CATEGORY_TROLL_TEMPLATES: Record<PrankCategoryId, string[]> = {
   gravity_puzzle: [
     'মাথা উল্টে গেছে নাকি জগত উল্টে গেছে, {NAME}?',
     'নিউটনও তোর এই পতন দেখে হাসত, {NAME}!',
+    'হালকা নাকি ভারী গ্রেভিটি—হিসাব গুলিয়ে ফেললি তো {NAME}!',
   ],
   timing_deception: [
     'ঠিক এক সেকেন্ডের ভুলে খেলা শেষ, {NAME}!',
@@ -100,6 +101,7 @@ const CATEGORY_TROLL_TEMPLATES: Record<PrankCategoryId, string[]> = {
   illusion: [
     'চোখের ধাঁধায় পড়ে আসল পথ হারালে এমনই হয়, {NAME}!',
     'যা দেখছিস সব সত্যি না, {NAME}—এটাই মায়াজাল!',
+    'নকল ছায়া আর বাঁকা দৃষ্টিকোণ দেখে পা ফসকে গেল নাকি, {NAME}?',
   ],
   character_control: [
     'হাত উল্টো চললে মাথাও গরম হয়, তাই না {NAME}?',

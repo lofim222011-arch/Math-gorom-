@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Crown,
@@ -34,7 +34,7 @@ interface VictoryOverlayProps {
   onHome: () => void;
 }
 
-interface ConfettiPiece {
+interface PooledBackdropParticle {
   x: number;
   y: number;
   vx: number;
@@ -43,8 +43,21 @@ interface ConfettiPiece {
   h: number;
   rot: number;
   vrot: number;
+  alpha: number;
   color: string;
-  isStar: boolean;
+  kind: 'confetti' | 'star' | 'dust';
+}
+
+interface TapSparkle {
+  active: boolean;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number;
+  maxLife: number;
+  size: number;
+  color: string;
 }
 
 export function VictoryOverlay({
@@ -64,14 +77,30 @@ export function VictoryOverlay({
   const styleMeta = VICTORY_STYLE_META[data.victoryStyle];
   const confettiCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mascotCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const tapSparkPoolRef = useRef<TapSparkle[]>(
+    Array.from({ length: 18 }, () => ({
+      active: false,
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      life: 0,
+      maxLife: 0.5,
+      size: 2,
+      color: '#fde047',
+    }))
+  );
 
   const [aiSnap, setAiSnap] = useState<VictoryAISessionSnapshot | null>(null);
 
   const particleBudget = useMemo(() => {
-    if (graphics.performanceMode || graphics.particleQuality === 'low') return 26;
-    if (graphics.particleQuality === 'medium') return 52;
-    return 84;
+    if (graphics.performanceMode || graphics.particleQuality === 'low') return 28;
+    if (graphics.particleQuality === 'medium') return 56;
+    return 92;
   }, [graphics.performanceMode, graphics.particleQuality]);
+
+  const showLightRays =
+    !graphics.performanceMode && graphics.preset !== 'low' && graphics.motionEffects;
 
   // Launch VictoryTrollAI brain session for real dynamic Bengali text & speech generation
   useEffect(() => {
@@ -97,6 +126,8 @@ export function VictoryOverlay({
         trapTypesEncountered: data.trapTypesEncountered,
         isNewBestTime: data.isNewBestTime,
         previousBestTimeSec: data.previousBestTimeSec,
+        victoryStyle: data.victoryStyle,
+        isRareVictory: styleMeta.isRare,
       },
     });
 
@@ -113,7 +144,28 @@ export function VictoryOverlay({
     voiceEnabled,
     voiceVolume,
     voiceLanguage,
+    styleMeta.isRare,
   ]);
+
+  const handleMascotTap = useCallback(() => {
+    victoryTrollAI.triggerInteractiveReaction();
+    const pool = tapSparkPoolRef.current;
+    const palette = styleMeta.confettiPalette;
+    for (let i = 0; i < pool.length; i++) {
+      const p = pool[i];
+      const ang = (i / pool.length) * Math.PI * 2 + (Math.random() - 0.5) * 0.3;
+      const spd = 46 + Math.random() * 68;
+      p.active = true;
+      p.x = 66;
+      p.y = 66;
+      p.vx = Math.cos(ang) * spd;
+      p.vy = Math.sin(ang) * spd - 24;
+      p.life = 0;
+      p.maxLife = 0.42 + Math.random() * 0.25;
+      p.size = 2 + Math.random() * 2.4;
+      p.color = palette[i % palette.length];
+    }
+  }, [styleMeta.confettiPalette]);
 
   // Keyboard shortcuts (Space/Enter -> Next Level, R -> Replay)
   useEffect(() => {
@@ -136,7 +188,7 @@ export function VictoryOverlay({
     return () => window.removeEventListener('keydown', onKey);
   }, [onNextLevel, onReplay]);
 
-  // Lightweight GPU-friendly confetti backdrop canvas
+  // Pooled GPU-friendly confetti, floating golden dust & star sparkle backdrop canvas
   useEffect(() => {
     const canvas = confettiCanvasRef.current;
     if (!canvas) return;
@@ -158,30 +210,38 @@ export function VictoryOverlay({
     window.addEventListener('resize', resize);
 
     const palette = styleMeta.confettiPalette;
-    const pieces: ConfettiPiece[] = Array.from({ length: particleBudget }, (_, idx) => {
+    const pool: PooledBackdropParticle[] = Array.from({ length: particleBudget }, (_, idx) => {
       const w = window.innerWidth;
+      const h = window.innerHeight;
+      const isDust = idx % 3 === 0;
+      const isStar = !isDust && idx % 5 === 0;
       const fromLeft = idx % 2 === 0;
       return {
-        x: fromLeft ? w * (0.1 + Math.random() * 0.35) : w * (0.55 + Math.random() * 0.35),
-        y: -20 - Math.random() * 240,
-        vx: (Math.random() - 0.5) * 95,
-        vy: 85 + Math.random() * 145,
-        w: 5 + Math.random() * 6,
-        h: 3 + Math.random() * 5,
+        x: isDust
+          ? Math.random() * w
+          : fromLeft
+            ? w * (0.08 + Math.random() * 0.36)
+            : w * (0.56 + Math.random() * 0.36),
+        y: isDust ? Math.random() * h : -20 - Math.random() * 240,
+        vx: isDust ? (Math.random() - 0.5) * 18 : (Math.random() - 0.5) * 95,
+        vy: isDust ? -(18 + Math.random() * 26) : 85 + Math.random() * 145,
+        w: isDust ? 2 + Math.random() * 2.5 : 5 + Math.random() * 6,
+        h: isDust ? 2 + Math.random() * 2.5 : 3 + Math.random() * 5,
         rot: Math.random() * Math.PI * 2,
-        vrot: (Math.random() - 0.5) * 7,
-        color: palette[idx % palette.length],
-        isStar: idx % 5 === 0,
+        vrot: isDust ? 0 : (Math.random() - 0.5) * 7,
+        alpha: isDust ? 0.35 + Math.random() * 0.4 : 0.85,
+        color: isDust ? styleMeta.primaryGold : palette[idx % palette.length],
+        kind: isDust ? 'dust' : isStar ? 'star' : 'confetti',
       };
     });
 
     if (prefersReduced) {
       ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
-      for (const p of pieces) {
+      for (const p of pool) {
         ctx.save();
         ctx.translate(p.x, Math.abs(p.y) % window.innerHeight);
         ctx.fillStyle = p.color;
-        ctx.globalAlpha = 0.72;
+        ctx.globalAlpha = 0.65;
         ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
         ctx.restore();
       }
@@ -203,11 +263,24 @@ export function VictoryOverlay({
       const h = window.innerHeight;
       ctx.clearRect(0, 0, w, h);
 
-      for (let i = 0; i < pieces.length; i++) {
-        const p = pieces[i];
-        p.x += p.vx * dt + Math.sin(now * 0.002 + i) * 14 * dt;
+      for (let i = 0; i < pool.length; i++) {
+        const p = pool[i];
+        p.x += p.vx * dt + Math.sin(now * 0.002 + i) * (p.kind === 'dust' ? 8 : 14) * dt;
         p.y += p.vy * dt;
         p.rot += p.vrot * dt;
+
+        if (p.kind === 'dust') {
+          if (p.y < -14) {
+            p.y = h + 12;
+            p.x = Math.random() * w;
+          }
+          ctx.fillStyle = p.color;
+          ctx.globalAlpha = p.alpha * (0.6 + Math.sin(now * 0.004 + i) * 0.35);
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.w, 0, Math.PI * 2);
+          ctx.fill();
+          continue;
+        }
 
         if (p.y > h + 24) {
           p.y = -18;
@@ -218,18 +291,18 @@ export function VictoryOverlay({
         ctx.translate(p.x, p.y);
         ctx.rotate(p.rot);
         ctx.fillStyle = p.color;
-        ctx.globalAlpha = 0.85;
-        if (p.isStar) {
+        ctx.globalAlpha = p.alpha;
+        if (p.kind === 'star') {
           ctx.beginPath();
-          const r = p.w * 0.65;
+          const r = p.w * 0.68;
           ctx.moveTo(0, -r);
-          ctx.lineTo(r * 0.35, 0);
+          ctx.lineTo(r * 0.32, -r * 0.32);
           ctx.lineTo(r, 0);
-          ctx.lineTo(r * 0.35, r * 0.35);
+          ctx.lineTo(r * 0.32, r * 0.32);
           ctx.lineTo(0, r);
-          ctx.lineTo(-r * 0.35, r * 0.35);
+          ctx.lineTo(-r * 0.32, r * 0.32);
           ctx.lineTo(-r, 0);
-          ctx.lineTo(-r * 0.35, 0);
+          ctx.lineTo(-r * 0.32, -r * 0.32);
           ctx.closePath();
           ctx.fill();
         } else {
@@ -237,6 +310,7 @@ export function VictoryOverlay({
         }
         ctx.restore();
       }
+      ctx.globalAlpha = 1;
     };
 
     rafId = window.requestAnimationFrame(tick);
@@ -246,7 +320,7 @@ export function VictoryOverlay({
     };
   }, [particleBudget, styleMeta, graphics.performanceMode, graphics.particleQuality]);
 
-  // Animated Victory Mascot stage synced directly to VictoryTrollAI emotion & speech waveform
+  // Animated Victory Mascot stage synced directly to VictoryTrollAI emotion, eye movement & speech waveform
   useEffect(() => {
     const canvas = mascotCanvasRef.current;
     if (!canvas) return;
@@ -269,12 +343,32 @@ export function VictoryOverlay({
       const h = canvas.height;
       ctx.clearRect(0, 0, w, h);
 
-      const auraGrad = ctx.createRadialGradient(w * 0.5, h * 0.82, 4, w * 0.5, h * 0.82, 46);
+      // Subtle golden/crimson rotating volumetric halo behind character
+      if (allowBloom) {
+        ctx.save();
+        ctx.translate(w * 0.5, h * 0.56);
+        ctx.rotate(elapsed * 0.45);
+        for (let r = 0; r < 6; r++) {
+          ctx.rotate((Math.PI * 2) / 6);
+          ctx.fillStyle = styleMeta.glowRgba;
+          ctx.globalAlpha = 0.28;
+          ctx.beginPath();
+          ctx.moveTo(0, 0);
+          ctx.lineTo(-7, -56);
+          ctx.lineTo(7, -56);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+        ctx.globalAlpha = 1;
+      }
+
+      const auraGrad = ctx.createRadialGradient(w * 0.5, h * 0.84, 4, w * 0.5, h * 0.84, 48);
       auraGrad.addColorStop(0, styleMeta.glowRgba);
       auraGrad.addColorStop(1, 'rgba(0,0,0,0)');
       ctx.fillStyle = auraGrad;
       ctx.beginPath();
-      ctx.ellipse(w * 0.5, h * 0.82, 46, 15, 0, 0, Math.PI * 2);
+      ctx.ellipse(w * 0.5, h * 0.84, 48, 15, 0, 0, Math.PI * 2);
       ctx.fill();
 
       ctx.save();
@@ -295,6 +389,8 @@ export function VictoryOverlay({
         allowBloom,
         eyeMood: emotionFrame.eyeMood,
         headTilt: emotionFrame.headTilt,
+        lookX: emotionFrame.lookX,
+        lookY: emotionFrame.lookY,
         reactTimer: emotionFrame.reactTimer,
         energyPulse: emotionFrame.energyPulse,
         isSurprised: emotionFrame.isSurprised,
@@ -303,6 +399,28 @@ export function VictoryOverlay({
         victoryTime: elapsed,
       });
       ctx.restore();
+
+      // Render interactive tap sparkles on top
+      const sparks = tapSparkPoolRef.current;
+      for (let i = 0; i < sparks.length; i++) {
+        const s = sparks[i];
+        if (!s.active) continue;
+        s.life += dt;
+        if (s.life >= s.maxLife) {
+          s.active = false;
+          continue;
+        }
+        s.x += s.vx * dt;
+        s.y += s.vy * dt;
+        s.vy += 120 * dt;
+        const alpha = 1 - s.life / s.maxLife;
+        ctx.fillStyle = s.color;
+        ctx.globalAlpha = alpha;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.size * (0.5 + alpha * 0.5), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
 
       rafId = window.requestAnimationFrame(drawFrame);
     };
@@ -340,6 +458,18 @@ export function VictoryOverlay({
         aria-hidden="true"
       />
 
+      {showLightRays && (
+        <div
+          className="pointer-events-none absolute top-1/2 left-1/2 w-[780px] h-[780px] z-0 opacity-35 animate-victory-ray-spin"
+          style={{
+            background: `conic-gradient(from 0deg, transparent 0deg, ${styleMeta.glowRgba} 18deg, transparent 36deg, rgba(255,46,76,0.18) 72deg, transparent 96deg, ${styleMeta.glowRgba} 140deg, transparent 168deg, rgba(250,204,21,0.16) 220deg, transparent 250deg, ${styleMeta.glowRgba} 305deg, transparent 340deg)`,
+            maskImage: 'radial-gradient(circle, rgba(0,0,0,0.9) 12%, transparent 68%)',
+            WebkitMaskImage: 'radial-gradient(circle, rgba(0,0,0,0.9) 12%, transparent 68%)',
+          }}
+          aria-hidden="true"
+        />
+      )}
+
       <div
         className="pointer-events-none absolute inset-0 z-0 opacity-75"
         style={{
@@ -350,7 +480,7 @@ export function VictoryOverlay({
 
       <div
         className={`relative z-10 w-full max-w-2xl rounded-2xl glass-panel border px-5 py-4 sm:px-7 sm:py-5 animate-liquid-enter overflow-hidden ${
-          styleMeta.isRare ? 'border-[#facc15]/75' : 'border-[#facc15]/45'
+          styleMeta.isRare ? 'border-[#facc15]/80' : 'border-[#facc15]/45'
         }`}
       >
         <div
@@ -384,18 +514,27 @@ export function VictoryOverlay({
           </p>
         </div>
 
-        {/* Center Stage: Live Lip-Synced Character + Dynamic Victory Troll AI Message + Metrics */}
+        {/* Center Stage: Interactive Live Lip-Synced Character + Dynamic Victory Troll AI Message + Metrics */}
         <div className="relative mt-3 flex flex-col sm:flex-row items-center gap-3.5 sm:gap-5">
-          {/* Mascot Canvas Stage */}
-          <div className="relative shrink-0 w-28 h-28 sm:w-32 sm:h-32 rounded-2xl glass-subcard border border-white/12 flex items-center justify-center overflow-hidden">
+          {/* Interactive Mascot Canvas Stage */}
+          <button
+            type="button"
+            onClick={handleMascotTap}
+            title="ক্যারেক্টারে ট্যাপ কর!"
+            aria-label="বিজয়ী ক্যারেক্টারে ট্যাপ করে রিয়্যাকশন দেখ"
+            className={`group relative shrink-0 w-28 h-28 sm:w-32 sm:h-32 rounded-2xl glass-subcard border transition-transform active:scale-95 flex items-center justify-center overflow-hidden cursor-pointer ${
+              styleMeta.isRare
+                ? 'border-[#facc15]/45 hover:border-[#facc15]/80'
+                : 'border-white/15 hover:border-[#facc15]/50'
+            }`}
+          >
             <canvas
               ref={mascotCanvasRef}
               width={132}
               height={132}
-              className="w-full h-full block"
-              aria-label="বিজয়ী ক্যারেক্টার অ্যানিমেশন"
+              className="w-full h-full block pointer-events-none"
             />
-          </div>
+          </button>
 
           {/* Right Column: AI Dialogue Card + Voice Controls + Tabular Stats */}
           <div className="flex-1 min-w-0 w-full flex flex-col gap-2.5 text-center sm:text-left">

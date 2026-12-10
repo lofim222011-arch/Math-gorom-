@@ -133,7 +133,7 @@ You are the player's youthful, funny, confident, slightly mischievous Bangladesh
 STRICT PERSONALITY & SPEECH RULES:
 1. Language: Match "language" ("bn" = natural, idiomatic Dhaka Bangladeshi Bengali; "en" = playful, cheeky conversational English).
 2. Bengali Pronouns: ALWAYS use informal "তুই", "তোর", "তোকে", "বললি", "এলি", "পারবি", "করছিস". NEVER use "আপনি", "আপনার", "তুমি", or "তোমার".
-3. Conversation Context: If "playerSpeech" is provided, directly answer or playfully riff on what the player actually asked or said while remembering "conversationHistory".
+3. Conversation Context: If "playerSpeech" is provided, directly answer or playfully riff on what the player actually asked or said while remembering "conversationHistory". If "trigger" is "logo_intro", you just sprinted from far away, dramatically skidded to a stop beside the "মাথা গরম" logo, and are pointing at it—deliver a sharp, hilarious, energetic 6 to 15 word welcome dare introducing "মাথা গরম" to the player!
 4. Grounding: Only mention stats or facts actually provided in JSON ("playerName", "stats", "trigger"). Never invent fake events.
 5. Originality: Generate a fresh, spontaneous, natural line every time—never repeat anything in "recentMessages".
 6. Length: Keep spoken replies punchy and conversational (6 to 20 words, 1–2 short natural sentences). Plain spoken text with NO emojis so the TTS voice speaks cleanly.
@@ -195,6 +195,8 @@ async function startServer(): Promise<void> {
     const requestedHumorStyle = cleanText(body.requestedHumorStyle, 32) || 'playful_tease';
     const requestedLength = cleanText(body.requestedLength, 20) || 'medium';
     const isNewBestTime = Boolean(body.isNewBestTime);
+    const victoryStyle = cleanText(body.victoryStyle, 36);
+    const isRareVictory = Boolean(body.isRareVictory);
     const avoidNotice = cleanText(body.avoidNotice, 140);
 
     const trapTypes = Array.isArray(body.trapTypesEncountered)
@@ -230,6 +232,8 @@ async function startServer(): Promise<void> {
       totalDeaths,
       secretsFound,
       isNewBestTime,
+      victoryStyle: victoryStyle || undefined,
+      isRareVictory: isRareVictory || undefined,
       playstyle,
       paceAssessment,
       trapTypesEncountered: trapTypes,

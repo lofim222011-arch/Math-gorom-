@@ -1,5 +1,5 @@
 import { devilBrain } from '../devilBrain';
-import type { DeathReason, PlayerBehaviorProfile } from '../types';
+import type { DeathReason, PlayerBehaviorProfile, VictoryAnimationStyle } from '../types';
 
 export type VictoryPaceAssessment =
   | 'flawless_speedrun'
@@ -21,6 +21,8 @@ export interface VictoryContextInput {
   trapTypesEncountered?: string[];
   isNewBestTime?: boolean;
   previousBestTimeSec?: number | null;
+  victoryStyle?: VictoryAnimationStyle;
+  isRareVictory?: boolean;
 }
 
 export interface AnalyzedVictoryContext {
@@ -36,6 +38,8 @@ export interface AnalyzedVictoryContext {
   secretsFound: number;
   isNewBestTime: boolean;
   previousBestTimeSec: number | null;
+  victoryStyle?: VictoryAnimationStyle;
+  isRareVictory: boolean;
   trapTypesEncountered: string[];
   recentEliminationReasons: DeathReason[];
   playstyle: PlayerBehaviorProfile['playstyle'];
@@ -97,6 +101,8 @@ export class GameContextAnalyzer {
       isNewBestTime: Boolean(input.isNewBestTime),
       previousBestTimeSec:
         input.previousBestTimeSec !== undefined ? input.previousBestTimeSec : null,
+      victoryStyle: input.victoryStyle,
+      isRareVictory: Boolean(input.isRareVictory),
       trapTypesEncountered: dedupTraps,
       recentEliminationReasons,
       playstyle: profile.playstyle,

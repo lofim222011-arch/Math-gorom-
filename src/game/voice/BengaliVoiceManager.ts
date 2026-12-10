@@ -2,7 +2,7 @@ import { soundEngine } from '../audio';
 import type { EyeMood } from '../character';
 import type { VoiceLanguageMode } from '../types';
 
-export type VoiceOwner = 'home' | 'victory' | 'settings';
+export type VoiceOwner = 'home' | 'victory' | 'settings' | 'intro';
 export type ResolvedVoiceLang = 'bn' | 'en';
 export type VoicePlaybackStatus =
   | 'idle'
@@ -527,6 +527,44 @@ class BengaliVoiceManager {
       if (oldestKey) this.wavCache.delete(oldestKey);
     }
     this.wavCache.set(cacheKey, buffer);
+  }
+
+  async prefetchSpeech(opts: {
+    text: string;
+    emotion?: EyeMood;
+    language?: VoiceLanguageMode;
+    signal?: AbortSignal;
+  }): Promise<boolean> {
+    if (!this.enabled || this.muted || this.volume <= 0.01) return false;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+    const lang = this.resolveEffectiveLanguage(opts.language);
+    const emotion: EyeMood = opts.emotion ?? 'mischievous';
+    const clean = opts.text.replace(/[\u{1F300}-\u{1FAFF}]/gu, '').trim();
+    if (!clean) return false;
+
+    const cacheKey = `${lang}:${emotion}:${clean}`;
+    if (this.wavCache.has(cacheKey)) return true;
+
+    try {
+      const res = await fetch(`${getApiBase()}${CANONICAL_VOICE_PROFILE.speechEndpoint}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: opts.signal,
+        body: JSON.stringify({
+          text: clean,
+          emotion,
+          language: lang,
+        }),
+      });
+      if (!res.ok) return false;
+      const payload = (await res.json().catch(() => ({}))) as { audioBase64?: string };
+      if (!payload.audioBase64) return false;
+      const wavBuffer = decodeBase64ToArrayBuffer(payload.audioBase64);
+      this.putWavCache(cacheKey, wavBuffer);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async speak(req: SpeakVoiceRequest): Promise<boolean> {

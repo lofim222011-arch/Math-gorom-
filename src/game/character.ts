@@ -11,7 +11,10 @@ export type CharacterAnimState =
   | 'trapped'
   | 'defeat'
   | 'victory'
-  | 'troll_react';
+  | 'troll_react'
+  | 'run_camera'
+  | 'slide_stop'
+  | 'point_logo';
 
 export type EyeMood =
   | 'calm'
@@ -60,6 +63,7 @@ export interface MascotRenderParams {
   isListening?: boolean; // Ear double-tap microphone active state
   victoryStyle?: VictoryAnimationStyle;
   victoryTime?: number;
+  pointDirection?: 1 | -1;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -108,6 +112,7 @@ export function drawMascotCharacter(
     isListening = false,
     victoryStyle,
     victoryTime = 0,
+    pointDirection = -1,
   } = p;
 
   const pulse = clamp(energyPulse, 0, 1);
@@ -181,22 +186,21 @@ export function drawMascotCharacter(
     return;
   }
 
+  const isCelebratingState = animState === 'victory' || animState === 'troll_react';
   const isGoldenVictory =
-    animState === 'victory' &&
+    isCelebratingState &&
     (victoryStyle === 'golden_celebration' || victoryStyle === 'legendary_victory');
   const isCrimsonVictory =
-    animState === 'victory' &&
+    isCelebratingState &&
     (victoryStyle === 'royal_crimson' || victoryStyle === 'funny_troll');
   const primaryGlow = controlsReversed
     ? '#a855f7'
-    : animState === 'victory' || animState === 'troll_react'
+    : isCelebratingState
       ? isGoldenVictory
         ? '#facc15'
         : isCrimsonVictory
           ? '#ff2e4c'
-          : victoryStyle === 'perfect_celebration'
-            ? '#22ff88'
-            : '#22ff88'
+          : '#22ff88'
       : '#ff2e4c';
 
   const rimColor = controlsReversed
@@ -509,20 +513,88 @@ export function drawMascotCharacter(
     }
   } else if (animState === 'troll_react') {
     const tNorm = clamp(reactTimer / 0.95, 0, 1);
-    const laughJitter = Math.sin(time * 15.5) * 0.85;
-    const bounce = Math.sin(tNorm * Math.PI * 2) * 3.0;
-    bobY = -Math.abs(bounce) + laughJitter * 0.5;
-    torsoPitch = Math.sin(tNorm * Math.PI * 2) * 0.08 + (eyeMood === 'mischievous' ? -facing * 0.06 : 0);
-    leftArmAngle = eyeMood === 'surprised' ? -1.45 : -0.75;
-    rightArmAngle =
-      eyeMood === 'surprised'
-        ? 1.45
-        : -facing * (1.72 + Math.sin(reactTimer * 18) * 0.4);
-    rightElbowBend = facing * 0.4;
-    headPitch =
-      eyeMood === 'mischievous'
-        ? -facing * 0.1 + Math.sin(time * 13.5) * 0.09
-        : Math.sin(reactTimer * 12) * 0.16;
+    if (eyeMood === 'surprised') {
+      // Surprised double-take hop + raised palms
+      const shockHop = Math.sin(clamp(reactTimer / 0.5, 0, 1) * Math.PI) * 5.2;
+      bobY = -shockHop;
+      torsoSquashX = 0.92;
+      torsoSquashY = 1.09;
+      leftArmAngle = -1.55;
+      rightArmAngle = 1.55;
+      headPitch = -facing * 0.1 + Math.sin(reactTimer * 12) * 0.12;
+    } else if (eyeMood === 'excited') {
+      // High-energy jumping celebration + synchronized pump
+      const hopWave = Math.abs(Math.sin(time * 8.4));
+      bobY = -hopWave * 6.2;
+      torsoSquashX = 1 - hopWave * 0.06;
+      torsoSquashY = 1 + hopWave * 0.07;
+      leftLegAngle = hopWave * 0.25;
+      rightLegAngle = -hopWave * 0.25;
+      leftArmAngle = -2.2 - Math.sin(time * 11) * 0.2;
+      rightArmAngle = 2.2 + Math.sin(time * 11) * 0.2;
+      headPitch = Math.sin(time * 7) * 0.11;
+    } else {
+      // Mischievous / teasing chuckle + expressive pointing gesture
+      const laughJitter = Math.sin(time * 15.5) * 0.9;
+      const bounce = Math.sin(tNorm * Math.PI * 2) * 3.0;
+      bobY = -Math.abs(bounce) + laughJitter * 0.55;
+      torsoPitch = -facing * 0.06 + Math.sin(tNorm * Math.PI * 2) * 0.07;
+      leftArmAngle = facing * 0.52;
+      leftElbowBend = -facing * 0.95;
+      rightArmAngle = -facing * (1.76 + Math.sin(reactTimer * 18) * 0.36);
+      rightElbowBend = facing * 0.42;
+      headPitch = -facing * 0.1 + Math.sin(time * 13.5) * 0.09;
+    }
+  } else if (animState === 'run_camera') {
+    // Full-body 3/4 frontal sprint toward the viewer with crisp knee lift & arm drive
+    const phase = runCycle * 13.8;
+    const stride = Math.sin(phase);
+    const lift = Math.abs(stride);
+    bobY = -lift * 3.6;
+    torsoPitch = Math.cos(phase) * 0.085;
+    torsoSquashX = 1 + (1 - lift) * 0.04;
+    torsoSquashY = 1 - (1 - lift) * 0.04;
+    leftLegAngle = stride * 0.56;
+    rightLegAngle = -stride * 0.56;
+    leftKneeBend = Math.max(0, -Math.cos(phase)) * 0.68;
+    rightKneeBend = Math.max(0, Math.cos(phase)) * 0.68;
+    leftArmAngle = -stride * 0.9;
+    rightArmAngle = stride * 0.9;
+    leftElbowBend = -facing * 0.72;
+    rightElbowBend = -facing * 0.72;
+    headPitch = Math.sin(phase) * 0.055;
+  } else if (animState === 'slide_stop') {
+    // Dramatic foreground arrival skid stop with flared balance arms
+    const skidVib = Math.sin(time * 28) * 0.45;
+    bobY = 3.1 + skidVib * 0.4;
+    torsoPitch = -facing * 0.24;
+    torsoSquashX = 1.11;
+    torsoSquashY = 0.89;
+    leftLegAngle = facing * 0.68;
+    rightLegAngle = -facing * 0.42;
+    leftKneeBend = 0.26;
+    rightKneeBend = 0.65;
+    leftArmAngle = -facing * 1.18;
+    rightArmAngle = facing * 1.24;
+    leftElbowBend = -facing * 0.35;
+    rightElbowBend = facing * 0.35;
+    headPitch = facing * 0.11;
+  } else if (animState === 'point_logo') {
+    // Confident pose pointing one gloved hand toward the revealed logo beside the character
+    const pointDir = pointDirection ?? -1;
+    const wave = Math.sin(time * 5.2);
+    bobY = Math.sin(time * 3.6) * 1.15 - 0.6;
+    torsoPitch = pointDir * 0.05;
+    torsoSquashX = 1.02;
+    torsoSquashY = 0.99;
+    leftLegAngle = -0.14;
+    rightLegAngle = 0.18;
+    // Back arm rests playfully on hip; front arm points cleanly toward pointDir
+    leftArmAngle = facing * 0.88;
+    leftElbowBend = -facing * 1.28;
+    rightArmAngle = pointDir * 1.56 - facing * 0.28 + wave * 0.065;
+    rightElbowBend = -pointDir * 0.08;
+    headPitch = -pointDir * 0.1 + Math.sin(time * 2.6) * 0.035;
   }
 
   // Energy pulse boosts chest & rim luminance
@@ -816,7 +888,8 @@ function resolveEyeMood(opts: {
   if (opts.isSurprised || opts.animState === 'trapped' || opts.animState === 'fall') {
     return 'surprised';
   }
-  if (opts.animState === 'troll_react') return 'mischievous';
+  if (opts.animState === 'troll_react' || opts.animState === 'point_logo') return 'mischievous';
+  if (opts.animState === 'run_camera' || opts.animState === 'slide_stop') return 'excited';
   if (opts.animState === 'idle') {
     if (opts.idlePersonality === 'arms_crossed') return 'mischievous';
     if (opts.idlePersonality === 'look_around' || opts.idlePersonality === 'head_tilt') {

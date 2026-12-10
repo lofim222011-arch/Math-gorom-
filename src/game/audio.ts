@@ -4,7 +4,7 @@ import type {
   VoiceLanguageMode,
 } from './types';
 
-export type MusicTrackMode = 'menu' | 'gameplay' | 'victory';
+export type MusicTrackMode = 'intro' | 'menu' | 'gameplay' | 'victory';
 
 class SoundEngine {
   private ctx: AudioContext | null = null;
@@ -213,6 +213,26 @@ class SoundEngine {
     this.playTone(190, 95, 0.11, 'sawtooth', 0.045, 0.03);
   }
 
+  playFootstepThud(intensity = 1): void {
+    const vol = Math.max(0.03, Math.min(0.16, 0.075 * intensity));
+    this.playTone(104, 44, 0.075, 'triangle', vol, 0);
+    this.playTone(230, 115, 0.032, 'sine', vol * 0.45, 0.008);
+  }
+
+  playSlideSkid(): void {
+    this.playTone(340, 86, 0.28, 'sawtooth', 0.095, 0);
+    this.playTone(118, 42, 0.24, 'triangle', 0.14, 0.04);
+    this.playTone(620, 260, 0.14, 'sine', 0.045, 0.02);
+  }
+
+  playLogoRevealImpact(): void {
+    this.playTone(74, 38, 0.55, 'triangle', 0.18, 0);
+    this.playTone(146.83, 73.42, 0.42, 'sawtooth', 0.075, 0);
+    this.playTone(440, 440, 0.48, 'sine', 0.07, 0.02);
+    this.playTone(659.25, 880, 0.44, 'sine', 0.055, 0.06);
+    this.playTone(1174.66, 1318.51, 0.52, 'sine', 0.038, 0.12);
+  }
+
   playJump(): void {
     this.playTone(210, 480, 0.11, 'square', 0.08);
   }
@@ -287,6 +307,44 @@ class SoundEngine {
     this.playTone(880, 1174.66, 0.16, 'sine', 0.11, 0.08);
   }
 
+  playBouncePad(): void {
+    this.playTone(190, 680, 0.14, 'triangle', 0.12, 0);
+    this.playTone(390, 940, 0.12, 'sine', 0.08, 0.03);
+  }
+
+  playPlatformCreak(): void {
+    this.playTone(145, 92, 0.1, 'triangle', 0.06, 0);
+    this.playTone(230, 165, 0.07, 'sine', 0.035, 0.02);
+  }
+
+  playIceSlip(): void {
+    this.playTone(980, 1460, 0.07, 'sine', 0.035, 0);
+  }
+
+  playPhysicsOrbBump(): void {
+    this.playTone(280, 140, 0.12, 'triangle', 0.11, 0);
+    this.playTone(480, 320, 0.08, 'sine', 0.06, 0.02);
+  }
+
+  playIllusionReveal(): void {
+    this.playTone(720, 420, 0.14, 'sine', 0.08, 0);
+    this.playTone(540, 860, 0.12, 'triangle', 0.06, 0.05);
+  }
+
+  playGravityField(variant: 'invert' | 'low_gravity' | 'high_gravity' | 'gravity_illusion' | 'normal'): void {
+    if (variant === 'low_gravity') {
+      this.playTone(320, 760, 0.18, 'sine', 0.09, 0);
+    } else if (variant === 'high_gravity') {
+      this.playTone(260, 110, 0.18, 'triangle', 0.11, 0);
+    } else if (variant === 'gravity_illusion') {
+      this.playTone(460, 620, 0.12, 'sine', 0.07, 0);
+    } else if (variant === 'invert') {
+      this.playControlReverse();
+    } else {
+      this.playTone(420, 320, 0.12, 'sine', 0.07, 0);
+    }
+  }
+
   playFakeDoor(): void {
     // Comical buzzer + zap
     this.playTone(220, 90, 0.25, 'sawtooth', 0.16);
@@ -335,6 +393,21 @@ class SoundEngine {
       notes.forEach((n, i) => {
         this.playTone(n, n * (i === 2 ? 0.96 : 1.02), 0.14, 'triangle', 0.12, i * 0.08);
       });
+    } else if (style === 'royal_crimson') {
+      // Regal crimson & gold fifths + noble chime flourish
+      this.playTone(146.83, 146.83, 0.58, 'sawtooth', 0.08, 0);
+      this.playTone(220.0, 220.0, 0.54, 'triangle', 0.11, 0.03);
+      const royalNotes = [440, 587.33, 659.25, 880, 1174.66];
+      royalNotes.forEach((n, i) => {
+        this.playTone(n, n * 1.006, i === royalNotes.length - 1 ? 0.48 : 0.16, 'triangle', 0.13, 0.06 + i * 0.085);
+      });
+    } else if (style === 'perfect_celebration') {
+      // Bright crystalline emerald/gold zero-death run fanfare
+      const perfectNotes = [523.25, 659.25, 783.99, 987.77, 1318.51, 1567.98];
+      perfectNotes.forEach((n, i) => {
+        this.playTone(n, n * 1.015, i === perfectNotes.length - 1 ? 0.46 : 0.12, 'sine', 0.13, i * 0.06);
+      });
+      this.playTone(2093.0, 2093.0, 0.38, 'triangle', 0.08, 0.36);
     } else if (style === 'legendary_victory') {
       // Royal triumph chord swell + golden shimmer cascade
       this.playTone(130.81, 130.81, 0.65, 'triangle', 0.15, 0);
@@ -433,6 +506,10 @@ class SoundEngine {
     this.activeTrack = null;
   }
 
+  playIntroMusic(): void {
+    this.startMusic('intro');
+  }
+
   playMenuMusic(): void {
     this.startMusic('menu');
   }
@@ -498,7 +575,7 @@ class SoundEngine {
     this.musicMasterGain.gain.linearRampToValueAtTime(targetGain, now + (mode === 'menu' ? 1.4 : 0.7));
 
     if (mode === 'victory') {
-      // Original celebratory uplifting synth progression (Cadd9 -> G/B -> Am7 -> Fmaj7)
+      // Celebratory uplifting synth progression (Cadd9 -> G/B -> Am7 -> Fmaj7) with shimmer bell
       const victoryChords = [
         [130.81, 261.63, 329.63, 392.0, 587.33],
         [98.0, 246.94, 293.66, 392.0, 493.88],
@@ -506,25 +583,70 @@ class SoundEngine {
         [87.31, 174.61, 220.0, 261.63, 329.63],
       ];
       const celebArp = [523.25, 659.25, 783.99, 1046.5, 783.99, 659.25, 587.33, 783.99];
+      const shimmerTop = [1567.98, 1318.51, 1174.66, 1318.51];
 
       const tickVictory = () => {
         if (!this.musicEnabled || !this.ctx || this.ctx.state !== 'running') return;
         const step = this.musicStep;
+        const chordIdx = Math.floor(step / 8) % victoryChords.length;
         if (step % 8 === 0) {
-          const chord = victoryChords[Math.floor(step / 8) % victoryChords.length];
-          this.scheduleMusicNote(chord[0], 2.5, 'triangle', 0.06, 0.08, 420);
-          this.scheduleMusicNote(chord[1], 2.4, 'sine', 0.032, 0.15, 720);
-          this.scheduleMusicNote(chord[2], 2.3, 'triangle', 0.022, 0.2, 920);
-          this.scheduleMusicNote(chord[3], 2.2, 'sine', 0.02, 0.24, 1100);
+          const chord = victoryChords[chordIdx];
+          this.scheduleMusicNote(chord[0], 2.5, 'triangle', 0.062, 0.08, 420);
+          this.scheduleMusicNote(chord[1], 2.4, 'sine', 0.034, 0.15, 720);
+          this.scheduleMusicNote(chord[2], 2.3, 'triangle', 0.024, 0.2, 920);
+          this.scheduleMusicNote(chord[3], 2.2, 'sine', 0.022, 0.24, 1100);
+          this.scheduleMusicNote(chord[4], 1.8, 'sine', 0.014, 0.26, 1450);
         }
         const arpHz = celebArp[step % celebArp.length];
         if (step % 2 === 0) {
-          this.scheduleMusicNote(arpHz, 0.42, 'sine', 0.024, 0.02, 1600);
+          this.scheduleMusicNote(arpHz, 0.42, 'sine', 0.024, 0.02, 1650);
+        } else if (step % 4 === 3) {
+          this.scheduleMusicNote(shimmerTop[chordIdx], 0.36, 'sine', 0.012, 0.015, 2200);
         }
         this.musicStep++;
       };
       tickVictory();
-      this.musicInterval = window.setInterval(tickVictory, 310);
+      this.musicInterval = window.setInterval(tickVictory, 300);
+      return;
+    }
+
+    if (mode === 'intro') {
+      // Dramatic cinematic buildup: deep sub drone + tense rhythmic pulse -> heroic logo chords -> warm mellow tail
+      const introChords = [
+        [73.42, 146.83, 220.0, 261.63, 349.23], // Dm9 mysterious open
+        [58.27, 116.54, 174.61, 233.08, 349.23], // Bbmaj9 rising sprint
+        [65.41, 130.81, 196.0, 246.94, 392.0], // Csus/maj heroic lift
+        [73.42, 146.83, 220.0, 293.66, 440.0], // Dm power resolution
+      ];
+      const motifNotes = [440.0, 0, 523.25, 587.33, 659.25, 0, 587.33, 523.25];
+
+      const tickIntro = () => {
+        if (!this.musicEnabled || !this.ctx || this.ctx.state !== 'running') return;
+        const step = this.musicStep;
+        const chordIdx = Math.min(introChords.length - 1, Math.floor(step / 8));
+        const chord = introChords[chordIdx];
+
+        if (step % 8 === 0) {
+          this.scheduleMusicNote(chord[0], 2.9, 'triangle', 0.065, 0.25, 260);
+          this.scheduleMusicNote(chord[1], 2.7, 'sawtooth', 0.022, 0.35, 520);
+          this.scheduleMusicNote(chord[2], 2.6, 'sine', 0.028, 0.4, 780);
+          this.scheduleMusicNote(chord[3], 2.5, 'triangle', 0.02, 0.45, 960);
+          this.scheduleMusicNote(chord[4], 2.2, 'sine', 0.015, 0.5, 1300);
+        }
+
+        // Subtle running momentum pulse during Scenes 2-4, gentle stillness during speech in Scenes 5-6
+        if (step >= 3 && step < 20) {
+          this.scheduleMusicNote(chord[0] * 2, 0.16, 'triangle', 0.036, 0.015, 420);
+        }
+        const m = motifNotes[step % motifNotes.length];
+        if (m > 0 && step >= 4 && step < 22) {
+          this.scheduleMusicNote(m, 0.36, 'sine', 0.02, 0.02, 1600);
+        }
+        this.musicStep++;
+      };
+
+      tickIntro();
+      this.musicInterval = window.setInterval(tickIntro, 310);
       return;
     }
 

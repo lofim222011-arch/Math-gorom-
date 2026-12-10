@@ -32,6 +32,7 @@ interface TitleScreenProps {
   voiceLanguage: VoiceLanguageMode;
   voiceVolume: number;
   returningFromGame?: boolean;
+  suppressInitialGreeting?: boolean;
   onStart: () => void;
   onOpenLevelSelect: () => void;
   onOpenRecords: () => void;
@@ -144,6 +145,7 @@ export function TitleScreen({
   voiceLanguage,
   voiceVolume,
   returningFromGame = false,
+  suppressInitialGreeting = false,
   onStart,
   onOpenLevelSelect,
   onOpenRecords,
@@ -206,11 +208,13 @@ export function TitleScreen({
       homeCharacterBrain.syncVoiceCue(res.line.emotion, res.line.poseHint);
     });
 
-    greetTimeoutRef.current = window.setTimeout(() => {
-      if (homeVoiceEngine.isHomeActive()) {
-        void homeCharacterBrain.triggerAIGreeting(returningFromGame);
-      }
-    }, returningFromGame ? 380 : 640);
+    if (!suppressInitialGreeting) {
+      greetTimeoutRef.current = window.setTimeout(() => {
+        if (homeVoiceEngine.isHomeActive()) {
+          void homeCharacterBrain.triggerAIGreeting(returningFromGame);
+        }
+      }, returningFromGame ? 380 : 640);
+    }
 
     return () => {
       isMicActiveRef.current = false;

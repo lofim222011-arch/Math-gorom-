@@ -21,16 +21,30 @@ export class CharacterEmotionController {
   private targetMood: VictoryCharacterReaction = 'victory';
   private victoryStyle: VictoryAnimationStyle = 'golden_celebration';
   private reactionStartTime: number | null = null;
+  private tapBoostUntil = 0;
+  private tapMoodOverride: VictoryCharacterReaction | null = null;
+  private tapCycleIndex = 0;
 
   reset(style: VictoryAnimationStyle): void {
     this.victoryStyle = style;
     this.targetMood = 'victory';
     this.reactionStartTime = null;
+    this.tapBoostUntil = 0;
+    this.tapMoodOverride = null;
   }
 
   setTargetEmotion(mood: VictoryCharacterReaction, elapsedSec: number): void {
     this.targetMood = mood;
     this.reactionStartTime = elapsedSec;
+  }
+
+  triggerInteractiveTap(elapsedSec: number): VictoryCharacterReaction {
+    const cycle: VictoryCharacterReaction[] = ['excited', 'mischievous', 'surprised', 'victory'];
+    const nextMood = cycle[this.tapCycleIndex % cycle.length];
+    this.tapCycleIndex += 1;
+    this.tapMoodOverride = nextMood;
+    this.tapBoostUntil = elapsedSec + 0.95;
+    return nextMood;
   }
 
   computeFrame(opts: {
@@ -44,6 +58,21 @@ export class CharacterEmotionController {
       this.victoryStyle === 'legendary_victory' ||
       this.victoryStyle === 'royal_crimson' ||
       this.victoryStyle === 'perfect_celebration';
+
+    const tapRemaining = Math.max(0, this.tapBoostUntil - elapsedSec);
+    if (tapRemaining > 0 && this.tapMoodOverride) {
+      const tapTimer = 0.95 - tapRemaining;
+      return {
+        animState: this.tapMoodOverride === 'victory' ? 'victory' : 'troll_react',
+        eyeMood: this.tapMoodOverride,
+        headTilt: Math.sin(tapTimer * 16) * 0.14 * (tapRemaining / 0.95),
+        lookX: Math.sin(tapTimer * 8) * 0.4,
+        lookY: -0.25,
+        energyPulse: Math.min(1, 0.72 + (tapRemaining / 0.95) * 0.28),
+        isSurprised: this.tapMoodOverride === 'surprised' && tapTimer < 0.6,
+        reactTimer: tapTimer,
+      };
+    }
 
     if (isThinking) {
       return {

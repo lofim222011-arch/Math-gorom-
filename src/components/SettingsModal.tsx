@@ -9,6 +9,7 @@ import {
   AlertTriangle,
   RefreshCw,
   ExternalLink,
+  Film,
 } from 'lucide-react';
 import { homeVoiceEngine, type VoiceCapabilityStatus } from '../game/homeVoiceEngine';
 import { detectRecommendedGraphics, getPresetGraphics } from '../game/themes';
@@ -28,6 +29,7 @@ interface SettingsModalProps {
   onUpdateSettings: (next: GameSettings) => void;
   onChangeName: (newName: string) => void;
   onResetProgress: () => void;
+  onReplayLogoIntro?: () => void;
   onClose: () => void;
 }
 
@@ -37,6 +39,7 @@ export function SettingsModal({
   onUpdateSettings,
   onChangeName,
   onResetProgress,
+  onReplayLogoIntro,
   onClose,
 }: SettingsModalProps) {
   const [editingName, setEditingName] = useState(playerName);
@@ -626,6 +629,52 @@ export function SettingsModal({
                   {Math.round(settings.controlOpacity * 100)}%
                 </span>
               </div>
+            </div>
+          </div>
+
+          {/* Cinematic Running Logo Intro Controls */}
+          <div className="flex flex-col gap-2.5">
+            <span className="text-xs font-bold text-zinc-300">সিনেমাটিক লোগো ইন্ট্রো (৩ডি রান ইন্ট্রো)</span>
+            <div className="flex flex-wrap items-center justify-between gap-3 px-3 py-2.5 rounded-xl glass-subcard border border-white/10">
+              <div className="flex flex-col gap-0.5">
+                <span className="text-sm font-medium text-zinc-200">মাথা গরম ইন্ট্রো অ্যানিমেশন</span>
+                <span className="text-[11px] text-zinc-400">
+                  দৌড়ে আসা, স্লাইড স্টপ, লোগো রিভিল ও ভয়েস ইন্ট্রো আবার দেখুন
+                </span>
+              </div>
+              {onReplayLogoIntro && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onReplayLogoIntro();
+                  }}
+                  className="min-h-[40px] inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#ff2e4c]/20 hover:bg-[#ff2e4c]/35 border border-[#ff2e4c]/55 text-[#fda4af] hover:text-white text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Film className="w-3.5 h-3.5" />
+                  <span>ইন্ট্রো আবার দেখুন</span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-4 py-2 px-3 rounded-xl glass-subcard border border-white/10">
+              <span className="text-sm font-medium text-zinc-200">প্রতিবার গেম চালুর সময় দেখাও</span>
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateSettings({
+                    ...settings,
+                    alwaysPlayLogoIntro: !settings.alwaysPlayLogoIntro,
+                  })
+                }
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                  settings.alwaysPlayLogoIntro
+                    ? 'bg-[#22ff88]/20 text-[#22ff88] border border-[#22ff88]/40'
+                    : 'bg-black/40 text-zinc-400 border border-white/10'
+                }`}
+              >
+                {settings.alwaysPlayLogoIntro ? 'চালু' : 'শুধু প্রথমবার'}
+              </button>
             </div>
           </div>
 

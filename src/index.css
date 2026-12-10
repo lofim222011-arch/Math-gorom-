@@ -445,6 +445,15 @@
   }
 }
 
+@keyframes victoryRaySpin {
+  0% {
+    transform: translate3d(-50%, -50%, 0) rotate(0deg);
+  }
+  100% {
+    transform: translate3d(-50%, -50%, 0) rotate(360deg);
+  }
+}
+
 .animate-victory-slam {
   animation: victoryTitleSlam 520ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
@@ -456,6 +465,11 @@
 
 .animate-victory-roast {
   animation: victoryRoastReveal 420ms cubic-bezier(0.16, 1, 0.3, 1) 180ms both;
+}
+
+.animate-victory-ray-spin {
+  animation: victoryRaySpin 28s linear infinite;
+  will-change: transform;
 }
 
 .victory-3d-text {
@@ -496,7 +510,8 @@
   .animate-fog-drift,
   .animate-victory-slam,
   .animate-victory-shimmer,
-  .animate-victory-roast {
+  .animate-victory-roast,
+  .animate-victory-ray-spin {
     animation: none !important;
   }
   .animate-liquid-enter {

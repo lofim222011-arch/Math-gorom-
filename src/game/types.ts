@@ -16,10 +16,12 @@ export type VoiceLanguageMode = 'auto' | 'bn' | 'en';
 
 export type VictoryAnimationStyle =
   | 'golden_celebration'
+  | 'royal_crimson'
   | 'cinematic_light'
   | 'funny_troll'
   | 'character_dance'
   | 'surprise_victory'
+  | 'perfect_celebration'
   | 'legendary_victory';
 
 export type VictoryCharacterReaction = 'surprised' | 'mischievous' | 'excited' | 'victory';
@@ -51,6 +53,7 @@ export interface GameSettings {
   controlOpacity: number; // 0.35..1
   hapticsEnabled: boolean;
   graphics: GraphicsSettings;
+  alwaysPlayLogoIntro?: boolean;
 }
 
 export interface PlayerProgress {
@@ -319,6 +322,41 @@ export interface PredictionSummary {
   movingDirection?: -1 | 0 | 1;
 }
 
+export type OpticalIllusionType =
+  | 'fake_depth'
+  | 'perspective_illusion'
+  | 'false_shadow'
+  | 'fake_safe_visual'
+  | 'moving_background'
+  | 'fake_distance'
+  | 'disappearing_visual'
+  | 'duplicate_platform'
+  | 'false_exit_visual'
+  | 'perspective_rotation'
+  | 'shadow_movement'
+  | 'visual_scale';
+
+export type PhysicsPrankFlavor =
+  | 'low_gravity'
+  | 'high_gravity'
+  | 'gravity_illusion'
+  | 'tilting_platform'
+  | 'bending_platform'
+  | 'delayed_move'
+  | 'slippery_surface'
+  | 'bouncy_surface'
+  | 'timed_shift'
+  | 'rolling_boulder'
+  | 'bouncy_orb'
+  | 'ricochet_crate';
+
+export interface PrankPlanX4Summary {
+  comboId: string;
+  activeIllusions: OpticalIllusionType[];
+  activePhysicsPranks: PhysicsPrankFlavor[];
+  multiStageNoteBn: string;
+}
+
 export interface AIDebugSnapshot {
   activeTrapPersonality: string;
   activeTrapState: string;
@@ -340,6 +378,7 @@ export interface AIDebugSnapshot {
   activeNodesCount: number;
   profile: PlayerBehaviorProfile;
   evolution?: EvolutionDebugSummary;
+  prankPlanX4?: PrankPlanX4Summary;
 }
 
 export type PlatformKind =
@@ -354,6 +393,15 @@ export type PlatformKind =
   | 'falling_trap'
   | 'fake_solid'
   | 'hidden_hole';
+
+export type PlatformPhysicsVariant =
+  | 'normal'
+  | 'tilting'
+  | 'bending'
+  | 'delayed_move'
+  | 'slippery'
+  | 'bouncy'
+  | 'timed_shift';
 
 export interface PlatformDef {
   id: string;
@@ -386,6 +434,15 @@ export interface PlatformDef {
   isSecret?: boolean;
   aiPersonality?: TrapPersonality;
   aiGroupId?: string;
+  // X.4 Environmental Physics & Illusion Modifiers (visual/physics extensions, never corrupting base collision)
+  physicsVariant?: PlatformPhysicsVariant;
+  slippery?: boolean;
+  bounceFactor?: number;
+  tiltOnStep?: boolean;
+  bendOnStep?: boolean;
+  moveDelaySec?: number;
+  timedShiftDelaySec?: number;
+  illusionType?: OpticalIllusionType;
 }
 
 export type SpikeDirection = 'up' | 'down' | 'left' | 'right';
@@ -465,6 +522,8 @@ export interface CheckpointDef {
   surpriseShift?: boolean;
 }
 
+export type GravityZoneVariant = 'invert' | 'low_gravity' | 'high_gravity' | 'gravity_illusion';
+
 export interface GravityZoneDef {
   id: string;
   x: number;
@@ -472,6 +531,25 @@ export interface GravityZoneDef {
   w: number;
   h: number;
   gravityScale: number;
+  variant?: GravityZoneVariant;
+  label?: string;
+}
+
+export type PhysicsObjectKind = 'rolling_boulder' | 'bouncy_orb' | 'ricochet_crate';
+
+export interface PhysicsObjectDef {
+  id: string;
+  kind: PhysicsObjectKind;
+  x: number;
+  y: number;
+  radius: number;
+  vx: number;
+  vy: number;
+  bounciness: number;
+  patrolMinX: number;
+  patrolMaxX: number;
+  surfaceY: number;
+  canReboundPlayer?: boolean;
   label?: string;
 }
 
@@ -527,6 +605,7 @@ export interface LevelDef {
   doors: DoorDef[];
   checkpoints?: CheckpointDef[];
   gravityZones?: GravityZoneDef[];
+  physicsObjects?: PhysicsObjectDef[];
   buttons?: TrollButtonDef[];
   triggers?: TriggerZoneDef[];
   idlePrankEnabled?: boolean;
@@ -539,6 +618,7 @@ export interface LevelDef {
     hazards: HazardDef[];
     doors: DoorDef[];
     gravityZones?: GravityZoneDef[];
+    physicsObjects?: PhysicsObjectDef[];
     triggers?: TriggerZoneDef[];
   };
 }

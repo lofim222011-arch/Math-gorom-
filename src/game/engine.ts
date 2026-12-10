@@ -3,6 +3,20 @@ import { soundEngine } from './audio';
 import { devilBrain } from './devilBrain';
 import { devilEvolution } from './devilEvolution';
 import { getEvolvedLevelFromCheckpoint, getLevel } from './levels';
+import { OpticalIllusionEngine } from './opticalIllusions';
+import {
+  FIXED_PHYSICS_DT,
+  PHYSICS_CONSTANTS,
+  type PlatformPhysicsRuntime,
+  type RuntimePhysicsObject,
+  assignEnvironmentalPhysicsPranks,
+  computePlayerHorizontalVelocity,
+  computeVariableGravityStep,
+  createDefaultPlatformPhysics,
+  resolvePlayerPhysicsObjectCollision,
+  stepPhysicsObjects,
+  stepPlatformPhysics,
+} from './physicsPranks';
 import {
   renderGameFrame,
   VIEWPORT_HEIGHT,
@@ -80,6 +94,7 @@ interface RuntimePlatform extends PlatformDef {
   chunkMax: number;
   essential?: boolean;
   aiState?: TrapBrainState;
+  physics: PlatformPhysicsRuntime;
 }
 
 interface RuntimeHazard extends HazardDef {
@@ -238,6 +253,8 @@ export class GameEngine {
   private doors: RuntimeDoor[] = [];
   private checkpoints: RuntimeCheckpoint[] = [];
   private gravityZones: GravityZoneDef[] = [];
+  private physicsObjects: RuntimePhysicsObject[] = [];
+  private illusionEngine = new OpticalIllusionEngine();
   private buttons: RuntimeButton[] = [];
   private triggers: TriggerZoneDef[] = [];
   private authoritativePlatforms: PlatformDef[] = [];
@@ -245,6 +262,14 @@ export class GameEngine {
   private integrityMonitor = new WorldIntegrityMonitor();
   private lastSafeGroundedPos = { x: 60, y: 420 };
   private isDestroyed = false;
+
+  // Fixed-timestep physics state & X.4 surface tracking
+  private physicsAccumulator = 0;
+  private standingPlatform: RuntimePlatform | null = null;
+  private carriedPlatformLast: RuntimePlatform | null = null;
+  private activeGravityVariant: 'normal' | 'invert' | 'low_gravity' | 'high_gravity' | 'gravity_illusion' = 'normal';
+  private iceSfxCooldown = 0;
+  private prefersReducedMotion = false;
 
   // Camera, Environmental Events & VFX state
   private camX = 0;
@@ -305,6 +330,10 @@ export class GameEngine {
         s: 8 + Math.random() * 20,
         a: 0.14 + Math.random() * 0.28,
       });
+    }
+
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      this.prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     }
 
     this.bindInputs();
@@ -550,6 +579,13 @@ export class GameEngine {
     this.controlsReversed = false;
     this.reverseTimer = 0;
     this.gravityScale = 1;
+    this.activeGravityVariant = 'normal';
+    this.physicsAccumulator = 0;
+    this.standingPlatform = null;
+    this.carriedPlatformLast = null;
+    this.iceSfxCooldown = 0;
+    this.physicsObjects = [];
+    this.illusionEngine.reset();
     this.cameraZoom = 1;
     this.targetZoom = 1;
     this.cameraZoomTimer = 0;
@@ -732,6 +768,33 @@ export class GameEngine {
     if (this.isPhase2) {
       devilBrain.notifyBossPhase(2, this.elapsedTime);
     }
+
+    // DEVIL BRAIN X.4: Select compatible non-repeating Optical Illusions + Physics Pranks
+    const prankPlanX4 = devilBrain.selectPrankPlanX4(this.currentLevel.id);
+    const attemptIdx = this.deathsThisLevel + 1;
+    const injectedPhysics = assignEnvironmentalPhysicsPranks({
+      levelId: this.currentLevel.id,
+      attemptIndex: attemptIdx,
+      platforms: this.platforms,
+      existingGravityZones: this.gravityZones,
+      existingPhysicsObjects: src.physicsObjects,
+      doors: this.doors,
+      spawn: this.activeSpawn,
+      activeFlavors: prankPlanX4.activePhysicsPranks,
+    });
+    if (injectedPhysics.addedGravityZones.length > 0) {
+      this.gravityZones.push(...injectedPhysics.addedGravityZones);
+    }
+    this.physicsObjects = injectedPhysics.physicsObjects;
+
+    this.illusionEngine.configureForAttempt({
+      levelId: this.currentLevel.id,
+      attemptIndex: attemptIdx,
+      activeIllusions: prankPlanX4.activeIllusions,
+      platforms: this.platforms,
+      doors: this.doors,
+      spawn: this.activeSpawn,
+    });
   }
 
   private buildRuntimePlatform = (p: PlatformDef): RuntimePlatform => {
@@ -767,6 +830,7 @@ export class GameEngine {
       chunkMin: chunkSpan.chunkMin,
       chunkMax: chunkSpan.chunkMax,
       essential: p.kind === 'solid' && !p.activateOnTriggerId && !p.appearOnTriggerId,
+      physics: createDefaultPlatformPhysics(p),
     };
   };
 
@@ -1073,21 +1137,27 @@ export class GameEngine {
       this.chromaticTimer = Math.max(0, this.chromaticTimer - dt);
     }
 
+    // Smooth cinematic slow-motion time scaling for victory particles & shockwaves during entry (0..0.42s)
+    const simDt =
+      this.victoryPoseActive && this.victoryElapsed < 0.42
+        ? dt * (0.28 + (this.victoryElapsed / 0.42) * 0.72)
+        : dt;
+
     // Update ambient background motes
     const moteSpeedMult = this.graphics.motionEffects ? 1 : 0.3;
     const theme = this.getCurrentTheme();
     for (const m of this.bgMotes) {
       if (theme.weather === 'rain' || theme.weather === 'snow' || theme.weather === 'sand') {
-        m.y += m.s * 1.4 * moteSpeedMult * dt;
+        m.y += m.s * 1.4 * moteSpeedMult * simDt;
         if (theme.weather === 'sand' || theme.weather === 'rain') {
-          m.x += 22 * dt;
+          m.x += 22 * simDt;
         }
         if (m.y > VIEWPORT_HEIGHT + 10) {
           m.y = -10;
           m.x = Math.random() * VIEWPORT_WIDTH;
         }
       } else {
-        m.y -= m.s * moteSpeedMult * dt;
+        m.y -= m.s * moteSpeedMult * simDt;
         if (m.y < -10) {
           m.y = VIEWPORT_HEIGHT + 10;
           m.x = Math.random() * VIEWPORT_WIDTH;
@@ -1101,19 +1171,19 @@ export class GameEngine {
 
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
-      p.life -= dt;
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.vy += 440 * dt;
+      p.life -= simDt;
+      p.x += p.vx * simDt;
+      p.y += p.vy * simDt;
+      p.vy += 440 * simDt;
       if (p.rot !== undefined && p.vrot !== undefined) {
-        p.rot += p.vrot * dt;
+        p.rot += p.vrot * simDt;
       }
       if (p.life <= 0) this.particlePool.swapRemove(i);
     }
 
     for (let i = this.shockwaves.length - 1; i >= 0; i--) {
       const sw = this.shockwaves[i];
-      sw.life -= dt;
+      sw.life -= simDt;
       const prog = 1 - Math.max(0, sw.life / sw.maxLife);
       sw.radius = 6 + (sw.maxRadius - 6) * (1 - Math.pow(1 - prog, 2));
       if (sw.life <= 0) this.shockwavePool.swapRemove(i);
@@ -1139,12 +1209,24 @@ export class GameEngine {
     if (this.victoryPoseActive) {
       this.victoryPoseTimer -= dt;
       this.victoryElapsed += dt;
-      this.victoryFlashAlpha = Math.max(0, this.victoryFlashAlpha - dt * 1.45);
-      this.cameraZoom += (this.targetZoom - this.cameraZoom) * Math.min(1, dt * 5.2);
+      this.victoryFlashAlpha = Math.max(0, this.victoryFlashAlpha - dt * 1.15);
 
-      // Gentle celebration camera focus toward player/door
+      // Brief cinematic slow-motion momentum settle during the first 0.42s
+      if (this.victoryElapsed < 0.42) {
+        const slowFactor = Math.max(0.14, 0.42 - this.victoryElapsed * 0.72);
+        this.px += this.pvx * dt * slowFactor * 0.35;
+        this.pvx *= Math.pow(0.08, dt);
+        this.pvy *= Math.pow(0.08, dt);
+        this.victoryFocusX = this.px + PLAYER_W / 2;
+        this.victoryFocusY = this.py + PLAYER_H / 2;
+      }
+
+      this.cameraZoom += (this.targetZoom - this.cameraZoom) * Math.min(1, dt * 4.4);
+
+      // Controlled cinematic camera pan & subtle drift toward victory focus
+      const driftX = Math.sin(this.victoryElapsed * 2.2) * 8;
       const focusCamX = clamp(
-        this.victoryFocusX - VIEWPORT_WIDTH * 0.5,
+        this.victoryFocusX + driftX - VIEWPORT_WIDTH * 0.5,
         0,
         Math.max(0, this.worldWidth - VIEWPORT_WIDTH)
       );
@@ -1153,33 +1235,33 @@ export class GameEngine {
         0,
         Math.max(0, this.worldHeight - VIEWPORT_HEIGHT)
       );
-      this.camX += (focusCamX - this.camX) * Math.min(1, dt * 4.5);
-      this.camY += (focusCamY - this.camY) * Math.min(1, dt * 4.5);
+      this.camX += (focusCamX - this.camX) * Math.min(1, dt * 4.2);
+      this.camY += (focusCamY - this.camY) * Math.min(1, dt * 4.2);
 
-      // Periodic golden/crimson celebration confetti sparks during cinematic showcase
+      // Periodic golden/crimson celebration dust & confetti sparks during cinematic showcase
       this.victoryConfettiCooldown -= dt;
-      if (this.victoryConfettiCooldown <= 0 && this.victoryPoseTimer > 0.12) {
+      if (this.victoryConfettiCooldown <= 0 && this.victoryPoseTimer > 0.14) {
         this.victoryConfettiCooldown =
-          this.graphics.particleQuality === 'low' || this.graphics.performanceMode ? 0.28 : 0.14;
+          this.graphics.particleQuality === 'low' || this.graphics.performanceMode ? 0.26 : 0.12;
         const meta = VICTORY_STYLE_META[this.victoryStyle];
         const palette = meta.confettiPalette;
         const pickA = palette[Math.floor(Math.random() * palette.length)];
         const pickB = palette[Math.floor(Math.random() * palette.length)];
-        const spreadX = (Math.random() - 0.5) * 140;
+        const spreadX = (Math.random() - 0.5) * 165;
         this.spawnParticles(
-          this.px + PLAYER_W / 2 + spreadX,
-          this.py - 18,
+          this.victoryFocusX + spreadX,
+          this.victoryFocusY - 28,
           pickA,
-          4,
-          145,
+          this.graphics.performanceMode ? 2 : 4,
+          140,
           'confetti'
         );
         this.spawnParticles(
-          this.px + PLAYER_W / 2 - spreadX * 0.5,
-          this.py - 10,
+          this.victoryFocusX - spreadX * 0.5,
+          this.victoryFocusY - 14,
           pickB,
-          3,
-          130,
+          this.graphics.performanceMode ? 2 : 3,
+          120,
           'star'
         );
       }
@@ -1230,7 +1312,10 @@ export class GameEngine {
       this.worldWidth
     );
 
-    // Timers
+    // Timers (frame-smooth)
+    if (this.iceSfxCooldown > 0) {
+      this.iceSfxCooldown = Math.max(0, this.iceSfxCooldown - dt);
+    }
     if (this.landAnimTimer > 0) {
       this.landAnimTimer = Math.max(0, this.landAnimTimer - dt);
     }
@@ -1277,6 +1362,42 @@ export class GameEngine {
     }
     this.cameraZoom += (this.targetZoom - this.cameraZoom) * Math.min(1, dt * 5.5);
 
+    // Fixed-Timestep 120Hz Physics Accumulator (deterministic across 60Hz/90Hz/120Hz devices)
+    this.physicsAccumulator = Math.min(0.1, this.physicsAccumulator + dt);
+    while (this.physicsAccumulator >= FIXED_PHYSICS_DT) {
+      this.physicsAccumulator -= FIXED_PHYSICS_DT;
+      this.stepSimulationFixed(FIXED_PHYSICS_DT, visWindow);
+      if (this.frozenForDeath || this.victoryPoseActive || this.paused) {
+        this.physicsAccumulator = 0;
+        break;
+      }
+    }
+
+    if (this.frozenForDeath || this.victoryPoseActive || this.paused) {
+      return;
+    }
+
+    // Update Dedicated Optical Illusion Engine (visual-only layer, zero collision side-effects!)
+    const illUpdate = this.illusionEngine.update({
+      time: this.elapsedTime,
+      dt,
+      camX: this.camX,
+      playerX: this.px + PLAYER_W / 2,
+      playerY: this.py + PLAYER_H / 2,
+      platforms: this.platforms,
+      graphics: this.graphics,
+      screenShakeEnabled: this.screenShakeEnabled,
+      reducedMotion: this.prefersReducedMotion,
+    });
+    if (illUpdate.falseExitDissolvedNow) {
+      const fe = illUpdate.falseExitDissolvedNow;
+      this.totalTrolls += 1;
+      soundEngine.playIllusionReveal();
+      this.spawnShockwave(fe.x + fe.w / 2, fe.y + fe.h / 2, '#38bdf8', 54);
+      this.spawnParticles(fe.x + fe.w / 2, fe.y + fe.h / 2, '#e879f9', 10, 120, 'spark');
+      this.spawnTag(fe.x + fe.w / 2, fe.y - 12, 'নকল দরজা! ধোঁকা 😂', '#38bdf8');
+    }
+
     // Smooth 2D World Camera Tracking with lookahead (safely finite-guarded)
     const targetCamX = clamp(
       this.px + PLAYER_W / 2 - VIEWPORT_WIDTH * 0.42 + this.facing * 45,
@@ -1295,6 +1416,44 @@ export class GameEngine {
     this.scaleX += (1 - this.scaleX) * Math.min(1, dt * 14);
     this.scaleY += (1 - this.scaleY) * Math.min(1, dt * 14);
 
+    // Scarf physics chain update
+    if (this.scarfPoints.length > 0) {
+      this.scarfPoints[0].x = this.px + PLAYER_W / 2 - this.facing * 4;
+      this.scarfPoints[0].y = this.gravityScale > 0 ? this.py + 10 : this.py + PLAYER_H - 10;
+      for (let i = 1; i < this.scarfPoints.length; i++) {
+        const prev = this.scarfPoints[i - 1];
+        const curr = this.scarfPoints[i];
+        const targetX = prev.x - this.facing * 5.5;
+        const targetY = prev.y + Math.sin(this.elapsedTime * 10 + i) * 1.4;
+        curr.x += (targetX - curr.x) * Math.min(1, dt * 18);
+        curr.y += (targetY - curr.y) * Math.min(1, dt * 18);
+      }
+    }
+
+    // Trail update
+    this.trail.push({ x: this.px + PLAYER_W / 2, y: this.py + PLAYER_H / 2 });
+    if (this.trail.length > 9) this.trail.shift();
+
+    // Run World Integrity Monitor check on active viewport terrain
+    this.integrityMonitor.verifyActiveViewportPlatforms({
+      elapsedSec: this.elapsedTime,
+      camX: this.camX,
+      camY: this.camY,
+      viewportWidth: VIEWPORT_WIDTH,
+      viewportHeight: VIEWPORT_HEIGHT,
+      playerX: this.px,
+      playerY: this.py,
+      runtimePlatforms: this.platforms,
+      authoritativeSource: this.authoritativePlatforms,
+      createRuntimePlatform: this.buildRuntimePlatform,
+    });
+
+    if (this.elapsedTime - this.lastHudPush > 0.12) {
+      this.pushHud(false);
+    }
+  }
+
+  private stepSimulationFixed(dt: number, visWindow: WorldVisibilityWindow): void {
     // Update platforms in active chunks (never unload essential terrain)
     for (const plat of this.platforms) {
       if (plat.revealFlash > 0) {
@@ -1321,29 +1480,58 @@ export class GameEngine {
       }
       const aiSpeedMult = clamp(aiNode?.speedMultiplier ?? 1, 0.85, 1.25);
 
-      if (plat.kind === 'moving' && plat.active) {
-        const prevX = plat.x;
-        const prevY = plat.y;
-        const spd = (plat.speed ?? 1.2) * aiSpeedMult;
-        plat.phase += dt * spd;
-        const t = (Math.sin(plat.phase - Math.PI / 2) + 1) * 0.5;
-        plat.x = plat.origX + (plat.dx ?? 0) * t;
-        plat.y = plat.origY + (plat.dy ?? 0) * t;
-        plat.vx = clamp((plat.x - prevX) / Math.max(dt, 0.001), -480, 480);
-        plat.vy = clamp((plat.y - prevY) / Math.max(dt, 0.001), -480, 480);
+      const playerStandingHere = this.onGround && this.standingPlatform === plat;
+      const offsetNorm = clamp(
+        (this.px + PLAYER_W / 2 - (plat.x + plat.w / 2)) / Math.max(12, plat.w * 0.5),
+        -1,
+        1
+      );
+      const physEvt = stepPlatformPhysics(plat.physics, playerStandingHere, offsetNorm, dt);
+      if (physEvt.didTriggerMove) {
+        soundEngine.playPlatformCreak();
+        this.spawnTag(plat.x + plat.w / 2, plat.y - 14, 'এখন নড়ছে!', '#a855f7');
+      }
+      if (physEvt.didTimedShift) {
+        soundEngine.playPlatformCreak();
+        this.spawnTag(plat.x + plat.w / 2, plat.y - 14, 'সরে যাচ্ছে!', '#f59e0b');
+      }
 
-        if (plat.reverseOnMid && !plat.reversedMid && Math.abs(t - 0.5) < 0.08 && this.onGround) {
-          const onThis =
-            this.px + PLAYER_W > plat.x &&
-            this.px < plat.x + plat.w &&
-            Math.abs(this.py + PLAYER_H - plat.y) < 6;
-          if (onThis) {
-            plat.reversedMid = true;
-            plat.phase += 1.6;
-            devilBrain.notifyTrapTriggered(plat.id, this.elapsedTime);
-            soundEngine.playTrapActivate();
-            this.spawnShockwave(plat.x + plat.w / 2, plat.y, '#a855f7', 50);
-            this.spawnTag(plat.x + plat.w / 2, plat.y - 16, 'হঠাৎ উল্টো!', '#a855f7');
+      if (plat.physics.physicsVariant === 'timed_shift' && plat.physics.timedShiftStarted) {
+        const prevY = plat.y;
+        plat.y = plat.origY + Math.sin((plat.physics.timedShiftTimer - 0.65) * 3.4) * 10;
+        plat.vy = clamp((plat.y - prevY) / Math.max(dt, 0.001), -240, 240);
+      }
+
+      if (plat.kind === 'moving' && plat.active) {
+        const waitingDelay =
+          plat.physics.physicsVariant === 'delayed_move' && plat.physics.moveDelayRemaining > 0;
+        if (waitingDelay) {
+          plat.vx = 0;
+          plat.vy = 0;
+        } else {
+          const prevX = plat.x;
+          const prevY = plat.y;
+          const spd = (plat.speed ?? 1.2) * aiSpeedMult;
+          plat.phase += dt * spd;
+          const t = (Math.sin(plat.phase - Math.PI / 2) + 1) * 0.5;
+          plat.x = plat.origX + (plat.dx ?? 0) * t;
+          plat.y = plat.origY + (plat.dy ?? 0) * t;
+          plat.vx = clamp((plat.x - prevX) / Math.max(dt, 0.001), -480, 480);
+          plat.vy = clamp((plat.y - prevY) / Math.max(dt, 0.001), -480, 480);
+
+          if (plat.reverseOnMid && !plat.reversedMid && Math.abs(t - 0.5) < 0.08 && this.onGround) {
+            const onThis =
+              this.px + PLAYER_W > plat.x &&
+              this.px < plat.x + plat.w &&
+              Math.abs(this.py + PLAYER_H - plat.y) < 6;
+            if (onThis) {
+              plat.reversedMid = true;
+              plat.phase += 1.6;
+              devilBrain.notifyTrapTriggered(plat.id, this.elapsedTime);
+              soundEngine.playTrapActivate();
+              this.spawnShockwave(plat.x + plat.w / 2, plat.y, '#a855f7', 50);
+              this.spawnTag(plat.x + plat.w / 2, plat.y - 16, 'হঠাৎ উল্টো!', '#a855f7');
+            }
           }
         }
       }
@@ -1443,20 +1631,49 @@ export class GameEngine {
       }
     }
 
-    // Check gravity zones
+    // Check gravity zones (supports invert, low_gravity, high_gravity, gravity_illusion)
     let activeGrav = 1;
+    let activeVariant: 'normal' | 'invert' | 'low_gravity' | 'high_gravity' | 'gravity_illusion' = 'normal';
     const pcx = this.px + PLAYER_W / 2;
     const pcy = this.py + PLAYER_H / 2;
     for (const gz of this.gravityZones) {
       if (pcx >= gz.x && pcx <= gz.x + gz.w && pcy >= gz.y && pcy <= gz.y + gz.h) {
         activeGrav = gz.gravityScale;
+        activeVariant =
+          gz.variant ??
+          (gz.gravityScale < 0
+            ? 'invert'
+            : gz.gravityScale < 0.85
+              ? 'low_gravity'
+              : gz.gravityScale > 1.15
+                ? 'high_gravity'
+                : 'gravity_illusion');
       }
     }
-    if (activeGrav !== this.gravityScale) {
+    if (activeGrav !== this.gravityScale || activeVariant !== this.activeGravityVariant) {
       this.gravityScale = activeGrav;
-      soundEngine.playControlReverse();
-      this.spawnShockwave(pcx, pcy, '#22ff88', 54);
-      this.spawnTag(pcx, pcy - 18, activeGrav < 0 ? 'গ্রেভিটি উল্টেছে!' : 'স্বাভাবিক!', '#22ff88');
+      this.activeGravityVariant = activeVariant;
+      soundEngine.playGravityField(activeVariant);
+      const tagCol =
+        activeVariant === 'low_gravity'
+          ? '#38bdf8'
+          : activeVariant === 'high_gravity'
+            ? '#f97316'
+            : activeVariant === 'gravity_illusion'
+              ? '#c084fc'
+              : '#22ff88';
+      const tagText =
+        activeVariant === 'low_gravity'
+          ? 'হালকা গ্রেভিটি!'
+          : activeVariant === 'high_gravity'
+            ? 'ভারী গ্রেভিটি!'
+            : activeVariant === 'gravity_illusion'
+              ? 'গ্রেভিটি ভ্রম!'
+              : activeGrav < 0
+                ? 'গ্রেভিটি উল্টেছে!'
+                : 'স্বাভাবিক!';
+      this.spawnShockwave(pcx, pcy, tagCol, 52);
+      this.spawnTag(pcx, pcy - 18, tagText, tagCol);
       this.pushHud(true);
     }
 
@@ -1468,15 +1685,22 @@ export class GameEngine {
     const moveAxis = this.controlsReversed ? -rawAxis : rawAxis;
     const moveDir = Math.abs(moveAxis) > 0.05 ? Math.sign(moveAxis) : 0;
 
-    const targetVx = moveAxis * MOVE_SPEED + this.envWindX * (this.onGround ? 0.25 : 0.72);
-    const accel = this.onGround ? 2850 : 2000;
-    const decel = this.onGround ? 2600 : 1000;
-    const rate = moveDir !== 0 ? accel : decel;
+    const onSlippery = Boolean(this.onGround && this.standingPlatform?.physics.physicsVariant === 'slippery');
+    const tiltAngle = this.onGround ? (this.standingPlatform?.physics.tiltAngle ?? 0) : 0;
+    this.pvx = computePlayerHorizontalVelocity({
+      pvx: this.pvx,
+      moveAxis,
+      onGround: this.onGround,
+      slippery: onSlippery,
+      tiltAngle,
+      envWindX: this.envWindX,
+      dt,
+    });
 
-    if (this.pvx < targetVx) {
-      this.pvx = Math.min(targetVx, this.pvx + rate * dt);
-    } else if (this.pvx > targetVx) {
-      this.pvx = Math.max(targetVx, this.pvx - rate * dt);
+    if (onSlippery && moveDir !== 0 && Math.abs(this.pvx) > 95 && Math.sign(this.pvx) !== moveDir && this.iceSfxCooldown <= 0) {
+      soundEngine.playIceSlip();
+      this.iceSfxCooldown = 0.25;
+      this.spawnParticles(this.px + PLAYER_W / 2, this.py + PLAYER_H, '#bae6fd', 4, 65, 'spark');
     }
 
     if (moveDir !== 0) {
@@ -1500,9 +1724,18 @@ export class GameEngine {
       this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - dt);
     }
 
+    const gravSign = this.gravityScale >= 0 ? 1 : -1;
+    const gravJumpScale = Math.abs(this.gravityScale) < 0.8 ? 0.86 : Math.abs(this.gravityScale) > 1.25 ? 1.12 : 1.0;
+
     if (this.jumpBufferTimer > 0 && this.coyoteTimer > 0) {
-      this.pvy = -JUMP_VEL * this.gravityScale;
+      this.pvy = -JUMP_VEL * gravJumpScale * gravSign;
+      // Moving platform momentum carry on jump-off
+      if (this.carriedPlatformLast) {
+        this.pvx += clamp(this.carriedPlatformLast.vx * 0.24, -65, 65);
+      }
       this.onGround = false;
+      this.standingPlatform = null;
+      this.carriedPlatformLast = null;
       this.coyoteTimer = 0;
       this.jumpBufferTimer = 0;
       this.scaleX = 0.78;
@@ -1533,7 +1766,7 @@ export class GameEngine {
 
     if (this.jumpReleased) {
       if ((this.gravityScale > 0 && this.pvy < -160) || (this.gravityScale < 0 && this.pvy > 160)) {
-        this.pvy *= 0.52;
+        this.pvy *= 0.54;
       }
       this.jumpReleased = false;
     }
@@ -1566,9 +1799,9 @@ export class GameEngine {
       }
     }
 
-    // Apply gravity & integrate position
-    this.pvy += BASE_GRAVITY * this.gravityScale * dt;
-    this.pvy = clamp(this.pvy, -920, 920);
+    // Apply variable jump gravity & integrate position cleanly
+    const jumpHeld = this.keysHeld.jump || this.touchHeld.jump;
+    this.pvy = computeVariableGravityStep(this.pvy, this.gravityScale, jumpHeld, dt);
 
     // Horizontal movement & seam-safe active-chunk collision
     this.px += this.pvx * dt;
@@ -1606,13 +1839,15 @@ export class GameEngine {
         }
         if (this.pvx > 0) {
           this.px = plat.x - PLAYER_W;
+          this.pvx = 0;
         } else if (this.pvx < 0) {
           this.px = plat.x + plat.w;
+          this.pvx = 0;
         }
       }
     }
 
-    // Swept vertical movement & active-chunk collision (prevents tunneling through thin platforms & side-wall snapping)
+    // Swept vertical movement & active-chunk collision
     const wasOnGround = this.onGround;
     const prevPy = this.py;
     const totalDy = this.pvy * dt;
@@ -1620,6 +1855,7 @@ export class GameEngine {
     const stepDy = totalDy / subSteps;
 
     this.onGround = false;
+    this.standingPlatform = null;
     let carriedPlatform: RuntimePlatform | null = null;
 
     for (let stepIdx = 0; stepIdx < subSteps; stepIdx++) {
@@ -1677,24 +1913,48 @@ export class GameEngine {
         const enteredFromBottom = stepStartPy >= plat.y + plat.h - platMoveSlack;
 
         if (this.pvy >= 0 && (enteredFromTop || !enteredFromBottom)) {
-          // Only land on top if we genuinely approached from above (never snap up a side wall!)
           if (!enteredFromTop && this.py + PLAYER_H - plat.y > 14) {
             continue;
           }
           this.py = plat.y - PLAYER_H;
+
+          // Bouncy spring surface launch when landing cleanly from above!
+          if (this.gravityScale > 0 && plat.physics.physicsVariant === 'bouncy') {
+            const bFactor = plat.bounceFactor ?? 1.24;
+            this.pvy = -JUMP_VEL * bFactor;
+            this.onGround = false;
+            plat.physics.bounceAnimTimer = 0.26;
+            this.scaleX = 0.72;
+            this.scaleY = 1.32;
+            soundEngine.playBouncePad();
+            this.spawnShockwave(this.px + PLAYER_W / 2, plat.y, '#facc15', 44);
+            this.spawnParticles(this.px + PLAYER_W / 2, plat.y, '#10b981', 8, 120, 'spark');
+            this.spawnTag(plat.x + plat.w / 2, plat.y - 14, 'বাউন্স!', '#facc15');
+            break;
+          }
+
           this.pvy = 0;
           if (this.gravityScale > 0) {
             this.onGround = true;
+            this.standingPlatform = plat;
             if (!wasOnGround) {
               this.scaleX = 1.24;
               this.scaleY = 0.78;
               this.landAnimTimer = 0.13;
-              soundEngine.playLand();
+              if (plat.physics.physicsVariant === 'bending') {
+                plat.physics.bendVel = Math.max(plat.physics.bendVel, 85);
+                soundEngine.playPlatformCreak();
+              } else {
+                soundEngine.playLand();
+              }
               devilBrain.recordLanding(this.px, plat.x + plat.w / 2, plat.w);
               this.spawnParticles(this.px + PLAYER_W / 2, this.py + PLAYER_H, '#a1a1aa', 5, 60, 'smoke');
             }
             if (plat.kind === 'moving' || plat.kind === 'rotating') {
               carriedPlatform = plat;
+              this.carriedPlatformLast = plat;
+            } else {
+              this.carriedPlatformLast = null;
             }
             if (plat.kind === 'solid' && !plat.crumbling) {
               this.lastSafeGroundedPos = { x: this.px, y: this.py };
@@ -1726,6 +1986,7 @@ export class GameEngine {
           this.pvy = 0;
           if (this.gravityScale < 0) {
             this.onGround = true;
+            this.standingPlatform = plat;
             if (!wasOnGround) {
               this.scaleX = 1.24;
               this.scaleY = 0.78;
@@ -1734,6 +1995,7 @@ export class GameEngine {
             }
             if (plat.kind === 'moving' || plat.kind === 'rotating') {
               carriedPlatform = plat;
+              this.carriedPlatformLast = plat;
             }
           }
         }
@@ -1766,23 +2028,34 @@ export class GameEngine {
       }
     }
 
-    // Scarf physics chain update
-    if (this.scarfPoints.length > 0) {
-      this.scarfPoints[0].x = this.px + PLAYER_W / 2 - this.facing * 4;
-      this.scarfPoints[0].y = this.gravityScale > 0 ? this.py + 10 : this.py + PLAYER_H - 10;
-      for (let i = 1; i < this.scarfPoints.length; i++) {
-        const prev = this.scarfPoints[i - 1];
-        const curr = this.scarfPoints[i];
-        const targetX = prev.x - this.facing * 5.5;
-        const targetY = prev.y + Math.sin(this.elapsedTime * 10 + i) * 1.4;
-        curr.x += (targetX - curr.x) * Math.min(1, dt * 18);
-        curr.y += (targetY - curr.y) * Math.min(1, dt * 18);
+    // Update Dynamic Physics Objects & elastic player interactions
+    if (this.physicsObjects.length > 0) {
+      stepPhysicsObjects(this.physicsObjects, dt);
+      for (const obj of this.physicsObjects) {
+        const hit = resolvePlayerPhysicsObjectCollision(
+          this.px,
+          this.py,
+          PLAYER_W,
+          PLAYER_H,
+          this.pvx,
+          this.pvy,
+          this.gravityScale,
+          obj
+        );
+        if (hit && hit.bumped) {
+          this.pvx = hit.reboundVx;
+          this.pvy = hit.reboundVy;
+          this.onGround = false;
+          this.scaleX = 0.8;
+          this.scaleY = 1.24;
+          soundEngine.playPhysicsOrbBump();
+          this.addShake(4);
+          this.spawnShockwave(hit.hitX, hit.hitY, '#22ff88', 46);
+          this.spawnParticles(hit.hitX, hit.hitY, '#e879f9', 8, 125, 'spark');
+          this.spawnTag(hit.hitX, hit.hitY - 14, hit.tagText, '#facc15');
+        }
       }
     }
-
-    // Trail update
-    this.trail.push({ x: this.px + PLAYER_W / 2, y: this.py + PLAYER_H / 2 });
-    if (this.trail.length > 9) this.trail.shift();
 
     // Track pre-death speed for evolution telemetry
     this.speedSampleSum += Math.abs(this.pvx);
@@ -2329,13 +2602,13 @@ export class GameEngine {
           soundEngine.playFinalVictory();
           soundEngine.playVictorySequence('legendary_victory');
           this.victoryPoseActive = true;
-          this.victoryPoseTimer = 0.95;
+          this.victoryPoseTimer = 1.45;
           this.victoryElapsed = 0;
-          this.victoryFlashAlpha = 0.42;
+          this.victoryFlashAlpha = 0.36;
           this.victoryFocusX = cx;
           this.victoryFocusY = cy;
           this.targetZoom = meta.cameraZoom;
-          this.addShake(Math.min(4.5, this.screenShakeEnabled ? 4.2 : 0));
+          this.addShake(Math.min(4.0, this.screenShakeEnabled ? 3.8 : 0));
           this.pendingWinData = {
             levelId: 20,
             roast: '',
@@ -2347,8 +2620,8 @@ export class GameEngine {
             victoryStyle: 'legendary_victory',
             reactionMood: 'victory',
           };
-          this.spawnShockwave(cx, cy, meta.primaryGold, 88);
-          this.spawnShockwave(cx, cy, meta.crimsonAccent, 60);
+          this.spawnShockwave(cx, cy, meta.primaryGold, 96);
+          this.spawnShockwave(cx, cy, meta.crimsonAccent, 64);
           this.spawnParticles(cx, cy, meta.primaryGold, 16, 220, 'star');
           this.spawnParticles(cx, cy, meta.crimsonAccent, 16, 205, 'confetti');
           this.spawnParticles(cx, cy, meta.emeraldAccent, 12, 185, 'confetti');
@@ -2366,13 +2639,13 @@ export class GameEngine {
           this.victoryStyle = chosenStyle;
           soundEngine.playVictorySequence(chosenStyle);
           this.victoryPoseActive = true;
-          this.victoryPoseTimer = 0.88;
+          this.victoryPoseTimer = meta.isRare ? 1.48 : 1.32;
           this.victoryElapsed = 0;
-          this.victoryFlashAlpha = chosenStyle === 'cinematic_light' ? 0.45 : 0.34;
+          this.victoryFlashAlpha = chosenStyle === 'cinematic_light' ? 0.38 : 0.3;
           this.victoryFocusX = cx;
           this.victoryFocusY = cy;
           this.targetZoom = meta.cameraZoom;
-          this.addShake(Math.min(4.5, this.screenShakeEnabled ? 3.8 : 0));
+          this.addShake(Math.min(4.0, this.screenShakeEnabled ? 3.4 : 0));
           this.pendingWinData = {
             levelId: this.currentLevel.id,
             roast: '',
@@ -2384,8 +2657,8 @@ export class GameEngine {
             victoryStyle: chosenStyle,
             reactionMood: 'mischievous',
           };
-          this.spawnShockwave(cx, cy, meta.primaryGold, 76);
-          this.spawnShockwave(cx, cy, meta.crimsonAccent, 52);
+          this.spawnShockwave(cx, cy, meta.primaryGold, 84);
+          this.spawnShockwave(cx, cy, meta.crimsonAccent, 56);
           this.spawnParticles(cx, cy, meta.primaryGold, 14, 210, 'star');
           this.spawnParticles(cx, cy, meta.crimsonAccent, 14, 195, 'confetti');
           this.spawnParticles(cx, cy, meta.emeraldAccent, 10, 175, 'confetti');
@@ -2394,23 +2667,7 @@ export class GameEngine {
       }
     }
 
-    // Run World Integrity Monitor check on active viewport terrain (recovers missing essential platforms without resetting level)
-    this.integrityMonitor.verifyActiveViewportPlatforms({
-      elapsedSec: this.elapsedTime,
-      camX: this.camX,
-      camY: this.camY,
-      viewportWidth: VIEWPORT_WIDTH,
-      viewportHeight: VIEWPORT_HEIGHT,
-      playerX: this.px,
-      playerY: this.py,
-      runtimePlatforms: this.platforms,
-      authoritativeSource: this.authoritativePlatforms,
-      createRuntimePlatform: this.buildRuntimePlatform,
-    });
-
-    if (this.elapsedTime - this.lastHudPush > 0.12) {
-      this.pushHud(false);
-    }
+    // End of fixed physics step (world integrity & HUD run cleanly at frame cadence in update())
   }
 
   private collectEncounteredTrapTypes(): string[] {
@@ -2445,6 +2702,16 @@ export class GameEngine {
       if (p.kind === 'falling_trap') found.add('পড়ে যাওয়া প্ল্যাটফর্ম');
       if (p.kind === 'teleport') found.add('টেলিপোর্ট প্ল্যাটফর্ম');
       if (p.kind === 'fake_solid') found.add('ভুয়া প্ল্যাটফর্ম');
+      if (p.physics.physicsVariant === 'slippery') found.add('পিছলানো বরফের পাটাতন');
+      if (p.physics.physicsVariant === 'bouncy') found.add('বাউন্সি স্প্রিং প্যাড');
+      if (p.physics.physicsVariant === 'tilting') found.add('হেলে পড়া তক্তা');
+    }
+    if (this.physicsObjects.length > 0) {
+      found.add('গড়িয়ে পড়া পাথর ও বাউন্স বল');
+    }
+    const planX4 = devilBrain.getActivePrankPlanX4();
+    if (planX4.activeIllusions.length > 0) {
+      found.add('অপটিক্যাল ইলুশন ধাঁধা');
     }
     return Array.from(found).slice(0, 8);
   }
@@ -2726,6 +2993,8 @@ export class GameEngine {
       gravityZones: this.gravityZones,
       buttons: this.buttons,
       idleAnvil: this.idleAnvil,
+      physicsObjects: this.physicsObjects,
+      illusions: this.illusionEngine.getSnapshot(),
       particles: this.particles,
       shockwaves: this.shockwaves,
       floatingTags: this.floatingTags,

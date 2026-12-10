@@ -3,14 +3,18 @@ import type {
   DeathReason,
   IntelligenceStage,
   MemoryLayersStatus,
+  OpticalIllusionType,
+  PhysicsPrankFlavor,
   PlayerBehaviorProfile,
   PlayerPlaystyleClass,
+  PrankPlanX4Summary,
   PredictedNextAction,
   PredictionSummary,
   TrapBrainState,
   TrapPersonality,
   TrapTacticMode,
 } from './types';
+import { ALL_OPTICAL_ILLUSION_TYPES } from './opticalIllusions';
 
 const BRAIN_STORAGE_KEY = 'matha_gorom_devil_brain_profile';
 
@@ -237,6 +241,15 @@ class DevilBrainSystem {
   private previousAttemptTactics = new Map<string, TrapTacticMode>();
   private previousAttemptDelays = new Map<string, number>();
 
+  // X.4 Physics + Optical Illusion Prank Director state (prevents consecutive repeats)
+  private recentX4ComboSignatures: string[] = [];
+  private activePrankPlanX4: PrankPlanX4Summary = {
+    comboId: 'X4-init',
+    activeIllusions: [],
+    activePhysicsPranks: [],
+    multiStageNoteBn: 'প্রাথমিক পর্যবেক্ষণ',
+  };
+
   constructor() {
     this.profile = this.loadProfile();
   }
@@ -334,6 +347,13 @@ class DevilBrainSystem {
     this.attemptCombinationId = 'X3-L1-A1-reset';
     this.previousAttemptTactics.clear();
     this.previousAttemptDelays.clear();
+    this.recentX4ComboSignatures = [];
+    this.activePrankPlanX4 = {
+      comboId: 'X4-reset',
+      activeIllusions: [],
+      activePhysicsPranks: [],
+      multiStageNoteBn: 'মেমরি রিসেট সম্পন্ন',
+    };
     this.profileVersion += 1;
     this.saveProfile();
   }
@@ -1199,6 +1219,115 @@ class DevilBrainSystem {
     };
   }
 
+  /**
+   * DEVIL BRAIN X.4: Selects a non-repeating, level-appropriate combination of
+   * Optical Illusions and Environmental Physics Pranks tailored to player style.
+   */
+  selectPrankPlanX4(levelId: number, attemptSeq = this.attemptComboSeq): PrankPlanX4Summary {
+    const safeLevel = Math.max(1, Math.floor(levelId));
+    const safeAttempt = Math.max(1, Math.floor(attemptSeq));
+    const soften = this.roundRetries >= 5 || this.profile.adaptiveDifficultyScore < 0.34;
+    const style = this.profile.playstyle;
+
+    const physicsPool: PhysicsPrankFlavor[] =
+      safeLevel === 1
+        ? ['bending_platform', 'bouncy_surface']
+        : safeLevel === 2
+          ? ['bending_platform', 'tilting_platform', 'slippery_surface', 'bouncy_surface', 'rolling_boulder']
+          : [
+              'tilting_platform',
+              'bending_platform',
+              'delayed_move',
+              'slippery_surface',
+              'bouncy_surface',
+              'timed_shift',
+              'low_gravity',
+              ...(soften ? [] : (['high_gravity'] as PhysicsPrankFlavor[])),
+              'gravity_illusion',
+              'rolling_boulder',
+              'bouncy_orb',
+              'ricochet_crate',
+            ];
+
+    // Weight illusion selection subtly by detected playstyle while cycling cleanly across all 12 types
+    const illusionPool: OpticalIllusionType[] =
+      safeLevel === 1
+        ? ['false_shadow', 'fake_safe_visual', 'moving_background']
+        : [...ALL_OPTICAL_ILLUSION_TYPES];
+
+    const illusionCount = safeLevel === 1 ? 2 : safeLevel <= 3 ? 2 : soften ? 2 : 3;
+    const physicsCount = safeLevel === 1 ? 1 : safeLevel <= 3 ? 2 : 3;
+
+    // Try up to 8 deterministic shifts so consecutive attempts NEVER share the exact same combo
+    let chosenIllusions: OpticalIllusionType[] = [];
+    let chosenPhysics: PhysicsPrankFlavor[] = [];
+    let signature = '';
+
+    for (let tryOffset = 0; tryOffset < 10; tryOffset++) {
+      const seed = safeLevel * 47 + safeAttempt * 31 + tryOffset * 17 + this.roundRetries * 7;
+      const illPick: OpticalIllusionType[] = [];
+      for (let i = 0; i < illusionCount; i++) {
+        const bias =
+          style === 'sprinter' && i === 0
+            ? (safeAttempt + tryOffset) % 2 === 0
+              ? 'fake_distance'
+              : 'false_exit_visual'
+            : style === 'hopper' && i === 0
+              ? 'disappearing_visual'
+              : illusionPool[(seed + i * 5) % illusionPool.length];
+        if (!illPick.includes(bias)) {
+          illPick.push(bias);
+        } else {
+          illPick.push(illusionPool[(seed + i * 7 + 3) % illusionPool.length]);
+        }
+      }
+
+      const physPick: PhysicsPrankFlavor[] = [];
+      for (let i = 0; i < physicsCount; i++) {
+        const pf = physicsPool[(seed + i * 3 + 1) % physicsPool.length];
+        if (!physPick.includes(pf)) {
+          physPick.push(pf);
+        } else {
+          physPick.push(physicsPool[(seed + i * 5 + 2) % physicsPool.length]);
+        }
+      }
+
+      const sig = `${illPick.join('+')}|${physPick.join('+')}`;
+      if (!this.recentX4ComboSignatures.includes(sig) || tryOffset === 9) {
+        chosenIllusions = illPick;
+        chosenPhysics = physPick;
+        signature = sig;
+        break;
+      }
+    }
+
+    this.recentX4ComboSignatures.push(signature);
+    if (this.recentX4ComboSignatures.length > 6) {
+      this.recentX4ComboSignatures.shift();
+    }
+
+    const comboId = `X4-L${safeLevel}-A${safeAttempt}-${(chosenIllusions[0] ?? 'none').slice(0, 6)}`;
+    const multiStageNoteBn = soften
+      ? 'সহনশীল মায়া ও পদার্থবিজ্ঞান চক্রান্ত সক্রিয়'
+      : chosenIllusions.includes('false_exit_visual')
+        ? 'মায়াবী নকল দরজা + পরিবেশগত পদার্থবিজ্ঞান জুটি'
+        : chosenPhysics.includes('low_gravity') || chosenPhysics.includes('high_gravity')
+          ? 'অভিকর্ষ বিভ্রম ও দৃশ্যমান ধাঁধার সমন্বয়'
+          : 'বহু-ধাপের অপটিক্যাল ইলুশন ও প্ল্যাটফর্ম চক্রান্ত';
+
+    this.activePrankPlanX4 = {
+      comboId,
+      activeIllusions: chosenIllusions,
+      activePhysicsPranks: chosenPhysics,
+      multiStageNoteBn,
+    };
+    return this.activePrankPlanX4;
+  }
+
+  getActivePrankPlanX4(): PrankPlanX4Summary {
+    return this.activePrankPlanX4;
+  }
+
   getDebugSnapshot(): AIDebugSnapshot {
     const focus = this.activeFocusTrapId ? this.trapNodes.get(this.activeFocusTrapId) : undefined;
     const f = this.profile.habitFlags;
@@ -1235,6 +1364,11 @@ class DevilBrainSystem {
       perfTickMs: Number(this.lastTickMs.toFixed(3)),
       activeNodesCount,
       profile: { ...this.profile, habitFlags: { ...this.profile.habitFlags } },
+      prankPlanX4: {
+        ...this.activePrankPlanX4,
+        activeIllusions: [...this.activePrankPlanX4.activeIllusions],
+        activePhysicsPranks: [...this.activePrankPlanX4.activePhysicsPranks],
+      },
     };
   }
 }

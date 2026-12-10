@@ -206,6 +206,25 @@ export function AIDebugPanel({ snapshot, onResetMemory, onClose }: AIDebugPanelP
             </div>
           )}
 
+          {/* X.4 Physics & Optical Illusions Plan */}
+          {snapshot.prankPlanX4 && (
+            <div className="bg-[#0c1626]/85 border border-cyan-500/30 rounded-lg px-2.5 py-1.5 space-y-1 text-[10px]">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-cyan-300">X.4 PHYSICS & ILLUSIONS</span>
+                <span className="text-[9px] text-zinc-400">{snapshot.prankPlanX4.comboId}</span>
+              </div>
+              <div className="text-zinc-200 leading-snug">
+                {snapshot.prankPlanX4.multiStageNoteBn}
+              </div>
+              <div className="text-[9px] text-cyan-200/90 truncate">
+                Illusions: {snapshot.prankPlanX4.activeIllusions.join(', ') || 'none'}
+              </div>
+              <div className="text-[9px] text-amber-200/90 truncate">
+                Physics: {snapshot.prankPlanX4.activePhysicsPranks.join(', ') || 'none'}
+              </div>
+            </div>
+          )}
+
           {/* Behaviour Profile Metrics */}
           <div className="grid grid-cols-4 gap-1 text-[9.5px] text-center">
             <div className="bg-black/35 rounded py-1 px-1">

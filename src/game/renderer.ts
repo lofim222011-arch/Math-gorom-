@@ -2,6 +2,14 @@ import { drawMascotCharacter, type CharacterAnimState } from './character';
 import type { WorldTheme } from './themes';
 import { HUNTER_CONFIGS } from './undergroundHunter';
 import type {
+  OpticalIllusionFrameSnapshot,
+  PlatformVisualTransform,
+} from './opticalIllusions';
+import type {
+  PlatformPhysicsRuntime,
+  RuntimePhysicsObject,
+} from './physicsPranks';
+import type {
   CheckpointDef,
   DoorDef,
   GraphicsSettings,
@@ -35,6 +43,7 @@ export interface RenderPlatform extends PlatformDef {
   phaseFraction?: number;
   teleportFlash?: number;
   aiState?: TrapBrainState;
+  physics?: PlatformPhysicsRuntime;
 }
 
 export interface RenderHazard extends HazardDef {
@@ -154,6 +163,8 @@ export interface RenderFrameState {
   gravityZones: GravityZoneDef[];
   buttons: RenderButton[];
   idleAnvil: { x: number; y: number; active: boolean } | null;
+  physicsObjects?: RuntimePhysicsObject[];
+  illusions?: OpticalIllusionFrameSnapshot;
   particles: Particle[];
   shockwaves: Shockwave[];
   floatingTags: FloatingTag[];
@@ -272,9 +283,21 @@ export function renderGameFrame(ctx: CanvasRenderingContext2D, state: RenderFram
     // 5. Weather & Ambient Dust / Embers / Snow / Rain / Glitch Bits
     drawWeatherLayer(ctx, state);
 
-    // 6. World Camera Transform (Scrolling + Zoom + Shake)
+    // 5.5 Background Vection Motion Illusion Stripes (moving_background)
+    if (state.illusions && Math.abs(state.illusions.bgVectionVx) > 1 && graphics.motionEffects) {
+      drawMovingBackgroundVection(ctx, time, state.illusions.bgVectionVx, theme);
+    }
+
+    // 6. World Camera Transform (Scrolling + Zoom + Perspective Rotation + Shake)
     ctx.save();
     try {
+      const worldRot = state.illusions?.worldRotationRad ?? 0;
+      if (Math.abs(worldRot) > 0.0005) {
+        ctx.translate(VIEWPORT_WIDTH / 2, VIEWPORT_HEIGHT / 2);
+        ctx.rotate(worldRot);
+        ctx.translate(-VIEWPORT_WIDTH / 2, -VIEWPORT_HEIGHT / 2);
+      }
+
       if (Math.abs(cameraZoom - 1) > 0.002) {
         const safePx = Number.isFinite(state.player.x) ? state.player.x : camX + VIEWPORT_WIDTH * 0.4;
         const safePy = Number.isFinite(state.player.y) ? state.player.y : camY + VIEWPORT_HEIGHT * 0.5;
@@ -293,42 +316,30 @@ export function renderGameFrame(ctx: CanvasRenderingContext2D, state: RenderFram
         ctx.translate(-camX + shakeX, -camY + shakeY);
       }
 
-      // 7. Gravity Zones (culled)
+      // 7. Gravity Zones (culled, supporting low/high/illusion/invert variants)
       for (const gz of state.gravityZones) {
         if (!isInView(gz.x, gz.y, gz.w, gz.h, camX, camY, 120 * zoomPadScale)) continue;
-    const grad = ctx.createLinearGradient(gz.x, gz.y, gz.x, gz.y + gz.h);
-    grad.addColorStop(0, 'rgba(34, 255, 136, 0.14)');
-    grad.addColorStop(0.5, 'rgba(34, 255, 136, 0.04)');
-    grad.addColorStop(1, 'rgba(34, 255, 136, 0.12)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(gz.x, gz.y, gz.w, gz.h);
-
-    ctx.strokeStyle = 'rgba(34, 255, 136, 0.38)';
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([7, 7]);
-    ctx.strokeRect(gz.x, gz.y, gz.w, gz.h);
-    ctx.setLineDash([]);
-
-    if (graphics.motionEffects) {
-      ctx.strokeStyle = 'rgba(34, 255, 136, 0.25)';
-      for (let i = 0; i < 4; i++) {
-        const lx = gz.x + ((i + 0.5) / 4) * gz.w;
-        const offset = (time * 90 + i * 75) % gz.h;
-        const ly = gz.y + gz.h - offset;
-        ctx.beginPath();
-        ctx.moveTo(lx, ly);
-        ctx.lineTo(lx, Math.max(gz.y, ly - 24));
-        ctx.stroke();
+        drawGravityZone(ctx, gz, time, graphics.motionEffects);
       }
-    }
 
-    if (gz.label) {
-      ctx.fillStyle = 'rgba(34, 255, 136, 0.85)';
-      ctx.font = '600 12px "Hind Siliguri", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(`↑ ${gz.label} ↑`, gz.x + gz.w / 2, gz.y + 22);
-    }
-  }
+      // 7.5 Perspective Illusion Connecting Beams (visual-only optical bridges)
+      if (state.illusions && state.illusions.perspectiveBridges.length > 0) {
+        for (const br of state.illusions.perspectiveBridges) {
+          const minX = Math.min(br.x1, br.x2);
+          const maxX = Math.max(br.x1, br.x2);
+          if (!isInView(minX, Math.min(br.y1, br.y2) - 20, maxX - minX, 60, camX, camY, 140)) continue;
+          ctx.save();
+          ctx.strokeStyle = br.color;
+          ctx.lineWidth = 6;
+          ctx.setLineDash([12, 8]);
+          ctx.beginPath();
+          ctx.moveTo(br.x1, br.y1);
+          ctx.lineTo(br.x2, br.y2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.restore();
+        }
+      }
 
   // 8. Moving Rails & Rotating Orbit Hubs
   for (const plat of state.platforms) {
@@ -383,27 +394,41 @@ export function renderGameFrame(ctx: CanvasRenderingContext2D, state: RenderFram
     }
   }
 
-      // 9. Soft Platform Cast Shadows (2.5D depth, culled)
+      // 9. Soft Platform Cast Shadows (2.5D depth + false_shadow / shadow_movement illusion offsets)
       if (graphics.shadowQuality !== 'off') {
+        const globalSweep = state.illusions?.shadowSweepGlobalX ?? 0;
         for (const plat of state.platforms) {
           if (plat.broken || plat.isPhasedOut) continue;
           if (plat.kind === 'invisible_block' && !plat.revealed) continue;
           if (plat.kind === 'invisible_safe' && !plat.revealed) continue;
           if (!isInView(plat.x, plat.y, plat.w, plat.h, camX, camY, 160 * zoomPadScale)) continue;
+          const tr = state.illusions?.platformTransforms.get(plat.id);
+          const shOffX = (tr?.shadowOffsetX ?? 6) + globalSweep * 0.45;
+          const shOffY = tr?.shadowOffsetY ?? 0;
           const shadowDepth = graphics.shadowQuality === 'full' ? 28 : 16;
-          const sGrad = ctx.createLinearGradient(0, plat.y + plat.h, 0, plat.y + plat.h + shadowDepth);
+          const sy = plat.y + plat.h + shOffY;
+          const sGrad = ctx.createLinearGradient(0, sy, 0, sy + shadowDepth);
           sGrad.addColorStop(0, 'rgba(0, 0, 0, 0.52)');
           sGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
           ctx.fillStyle = sGrad;
-          ctx.fillRect(plat.x + 6, plat.y + plat.h, plat.w - 4, shadowDepth);
+          ctx.fillRect(plat.x + shOffX, sy, plat.w - 4, shadowDepth);
         }
       }
 
-      // 10. 2.5D Platforms with Bevels, Cracks, Phasing & Teleport FX (generous zoom-aware cull pad)
+      // 9.5 Duplicate Ghost Platforms (visual-only optical decoys, zero collision)
+      if (state.illusions && state.illusions.duplicateGhosts.length > 0) {
+        for (const g of state.illusions.duplicateGhosts) {
+          if (!isInView(g.x, g.y, g.w, g.h, camX, camY, 140)) continue;
+          drawDuplicateGhostPlatform(ctx, g.x, g.y, g.w, g.h, theme, time + g.phaseOffset);
+        }
+      }
+
+      // 10. 2.5D Platforms with Bevels, Cracks, Phasing, Physics Deform & Optical Illusion Visuals
       for (const plat of state.platforms) {
         if (plat.broken) continue;
         if (!isInView(plat.x, plat.y, plat.w, plat.h, camX, camY, 200 * zoomPadScale)) continue;
-        draw25DPlatform(ctx, plat, theme, time);
+        const tr = state.illusions?.platformTransforms.get(plat.id);
+        draw25DPlatform(ctx, plat, theme, time, tr);
       }
 
       // 11. Checkpoints (culled)
@@ -418,6 +443,15 @@ export function renderGameFrame(ctx: CanvasRenderingContext2D, state: RenderFram
         drawButton(ctx, btn, allowBloom);
       }
 
+      // 12.5 False Decorative Exit Decoy (false_exit_visual — strictly non-lethal visual illusion)
+      if (state.illusions && state.illusions.falseExits.length > 0) {
+        for (const fe of state.illusions.falseExits) {
+          if (fe.dissolveAlpha <= 0.02) continue;
+          if (!isInView(fe.x, fe.y, fe.w, fe.h, camX, camY, 120)) continue;
+          drawFalseVisualExit(ctx, fe, time);
+        }
+      }
+
       // 13. 2.5D Portal Exit Doors (culled)
       for (const door of state.doors) {
         if (!isInView(door.x, door.y, door.w, door.h, camX, camY, 160 * zoomPadScale)) continue;
@@ -428,6 +462,16 @@ export function renderGameFrame(ctx: CanvasRenderingContext2D, state: RenderFram
       for (const h of state.hazards) {
         if (!isInView(h.x, h.y, h.w, h.h, camX, camY, 160 * zoomPadScale)) continue;
         drawHazard(ctx, h, time, allowBloom);
+      }
+
+      // 14.5 Dynamic Environmental Physics Objects (Rolling Boulders, Bouncy Orbs, Ricochet Crates)
+      if (state.physicsObjects && state.physicsObjects.length > 0) {
+        for (const obj of state.physicsObjects) {
+          if (!isInView(obj.x - obj.radius, obj.y - obj.radius, obj.radius * 2, obj.radius * 2, camX, camY, 120)) {
+            continue;
+          }
+          drawPhysicsObject(ctx, obj, allowBloom);
+        }
       }
 
   // 15. Idle Anvil Trap
@@ -449,7 +493,7 @@ export function renderGameFrame(ctx: CanvasRenderingContext2D, state: RenderFram
     }
   }
 
-  // 17.5 Dynamic Victory Aura & Light Rays behind celebrating mascot
+  // 17.5 Dynamic Victory Aura, Golden Light Burst, Floating Dust & Volumetric Rays
   if (state.victoryFx?.active) {
     const vMeta = VICTORY_STYLE_META[state.victoryFx.style];
     const vt = state.victoryFx.timer;
@@ -457,31 +501,47 @@ export function renderGameFrame(ctx: CanvasRenderingContext2D, state: RenderFram
     const fy = state.victoryFx.focusY;
     ctx.save();
     if (allowBloom) ctx.globalCompositeOperation = 'lighter';
-    const burstR = 95 + Math.sin(vt * 6) * 14;
-    const aura = ctx.createRadialGradient(fx, fy, 4, fx, fy, burstR);
+    const burstR = 112 + Math.sin(vt * 5.2) * 14;
+    const aura = ctx.createRadialGradient(fx, fy - 12, 4, fx, fy - 12, burstR);
     aura.addColorStop(0, vMeta.glowRgba);
-    aura.addColorStop(0.55, vMeta.beamColor);
+    aura.addColorStop(0.5, vMeta.beamColor);
     aura.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = aura;
     ctx.beginPath();
-    ctx.arc(fx, fy, burstR, 0, Math.PI * 2);
+    ctx.arc(fx, fy - 12, burstR, 0, Math.PI * 2);
     ctx.fill();
 
     if (graphics.preset !== 'low' && !graphics.performanceMode) {
-      const rayCount = state.victoryFx.style === 'legendary_victory' ? 8 : 6;
-      ctx.translate(fx, fy);
-      ctx.rotate(vt * 0.7);
+      const rayCount = vMeta.isRare ? 10 : 7;
+      ctx.save();
+      ctx.translate(fx, fy - 12);
+      ctx.rotate(vt * 0.55);
       ctx.fillStyle = vMeta.beamColor;
       for (let r = 0; r < rayCount; r++) {
         ctx.save();
         ctx.rotate((r * Math.PI * 2) / rayCount);
         ctx.beginPath();
         ctx.moveTo(0, 0);
-        ctx.lineTo(-10, -burstR * 1.15);
-        ctx.lineTo(10, -burstR * 1.15);
+        ctx.lineTo(-11, -burstR * 1.35);
+        ctx.lineTo(11, -burstR * 1.35);
         ctx.closePath();
         ctx.fill();
         ctx.restore();
+      }
+      ctx.restore();
+
+      // Floating golden glowing dust motes rising around hero
+      const dustCount = vMeta.isRare ? 14 : 9;
+      for (let d = 0; d < dustCount; d++) {
+        const ang = vt * 1.6 + d * ((Math.PI * 2) / dustCount);
+        const rad = 26 + ((d * 17) % 58);
+        const dx = fx + Math.cos(ang) * rad;
+        const dy = fy - 10 + Math.sin(ang * 0.8) * 28 - ((vt * 26 + d * 9) % 46);
+        ctx.fillStyle = d % 3 === 0 ? vMeta.crimsonAccent : vMeta.primaryGold;
+        ctx.globalAlpha = 0.55 + Math.sin(vt * 6 + d) * 0.3;
+        ctx.beginPath();
+        ctx.arc(dx, dy, 1.5 + (d % 2) * 0.9, 0, Math.PI * 2);
+        ctx.fill();
       }
     }
     ctx.restore();
@@ -607,25 +667,83 @@ export function renderGameFrame(ctx: CanvasRenderingContext2D, state: RenderFram
       ctx.restore();
     }
 
-    // 23.5 Subtle Victory Screen Flash & Dynamic Lighting Tint
-    if (state.victoryFx?.active && state.victoryFx.flashAlpha > 0.01) {
+    // 23.5 Subtle Victory Screen Flash, Radial Motion Blur Streaks & 3D VICTORY! Intro Banner
+    if (state.victoryFx?.active) {
       const vMeta = VICTORY_STYLE_META[state.victoryFx.style];
-      ctx.save();
-      ctx.globalAlpha = Math.min(0.42, state.victoryFx.flashAlpha);
-      const screenGlow = ctx.createRadialGradient(
-        VIEWPORT_WIDTH / 2,
-        VIEWPORT_HEIGHT / 2,
-        20,
-        VIEWPORT_WIDTH / 2,
-        VIEWPORT_HEIGHT / 2,
-        VIEWPORT_WIDTH * 0.65
-      );
-      screenGlow.addColorStop(0, '#fffbeb');
-      screenGlow.addColorStop(0.5, vMeta.primaryGold);
-      screenGlow.addColorStop(1, vMeta.crimsonAccent);
-      ctx.fillStyle = screenGlow;
-      ctx.fillRect(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
-      ctx.restore();
+      const vt = state.victoryFx.timer;
+
+      if (state.victoryFx.flashAlpha > 0.01) {
+        ctx.save();
+        ctx.globalAlpha = Math.min(0.36, state.victoryFx.flashAlpha);
+        const screenGlow = ctx.createRadialGradient(
+          VIEWPORT_WIDTH / 2,
+          VIEWPORT_HEIGHT / 2,
+          20,
+          VIEWPORT_WIDTH / 2,
+          VIEWPORT_HEIGHT / 2,
+          VIEWPORT_WIDTH * 0.65
+        );
+        screenGlow.addColorStop(0, '#fffbeb');
+        screenGlow.addColorStop(0.48, vMeta.primaryGold);
+        screenGlow.addColorStop(1, vMeta.crimsonAccent);
+        ctx.fillStyle = screenGlow;
+        ctx.fillRect(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+        ctx.restore();
+      }
+
+      // Subtle cinematic radial zoom motion streaks during slow-motion entry
+      if (graphics.motionEffects && !graphics.performanceMode && vt < 0.75) {
+        const streakAlpha = Math.max(0, 1 - vt / 0.75) * 0.24;
+        ctx.save();
+        ctx.translate(VIEWPORT_WIDTH / 2, VIEWPORT_HEIGHT / 2);
+        ctx.strokeStyle = vMeta.primaryGold;
+        ctx.globalAlpha = streakAlpha;
+        ctx.lineWidth = 2;
+        for (let i = 0; i < 12; i++) {
+          const a = (i * Math.PI * 2) / 12 + vt * 0.4;
+          const r1 = 220 + (i % 3) * 30;
+          const r2 = 440 + (i % 2) * 50;
+          ctx.beginPath();
+          ctx.moveTo(Math.cos(a) * r1, Math.sin(a) * r1);
+          ctx.lineTo(Math.cos(a) * r2, Math.sin(a) * r2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Sophisticated 3D Metallic "VICTORY!" Title Intro Reveal on Canvas
+      if (vt > 0.16) {
+        const t = Math.min(1, (vt - 0.16) / 0.34);
+        const easeOutBack = 1 - Math.pow(1 - t, 3) * 0.9;
+        const scale = 1.24 - 0.24 * easeOutBack;
+        ctx.save();
+        ctx.translate(VIEWPORT_WIDTH / 2, VIEWPORT_HEIGHT * 0.28);
+        ctx.scale(scale, scale);
+        ctx.globalAlpha = Math.min(1, t * 1.4);
+        ctx.font = '900 54px "Bricolage Grotesque", system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+
+        // 3D depth extrusion shadow layers
+        ctx.fillStyle = 'rgba(20, 6, 14, 0.92)';
+        ctx.fillText('VICTORY!', 0, 6);
+        ctx.fillStyle = vMeta.crimsonAccent;
+        ctx.fillText('VICTORY!', 0, 3);
+
+        // Metallic gold gradient top face
+        const titleGrad = ctx.createLinearGradient(0, -26, 0, 26);
+        titleGrad.addColorStop(0, '#fffbeb');
+        titleGrad.addColorStop(0.38, vMeta.primaryGold);
+        titleGrad.addColorStop(0.75, '#f59e0b');
+        titleGrad.addColorStop(1, vMeta.crimsonAccent);
+        ctx.fillStyle = titleGrad;
+        ctx.fillText('VICTORY!', 0, 0);
+
+        ctx.font = '700 15px "Hind Siliguri", system-ui, sans-serif';
+        ctx.fillStyle = '#fef08a';
+        ctx.fillText(vMeta.titleBn, 0, 38);
+        ctx.restore();
+      }
     }
 
     // 24. Level Transition Fade Veil
@@ -903,7 +1021,8 @@ function draw25DPlatform(
   ctx: CanvasRenderingContext2D,
   plat: RenderPlatform,
   theme: WorldTheme,
-  time: number
+  time: number,
+  illusionTransform?: PlatformVisualTransform
 ): void {
   if (
     !Number.isFinite(plat.x) ||
@@ -950,20 +1069,52 @@ function draw25DPlatform(
 
   const jitterX = plat.crumbling ? (Math.random() - 0.5) * 4.5 : 0;
   const jitterY = plat.crumbling ? (Math.random() - 0.5) * 3.0 : 0;
-  const x = plat.x + jitterX;
-  const y = plat.y + jitterY;
+  const illX = illusionTransform?.offsetX ?? 0;
+  const illY = illusionTransform?.offsetY ?? 0;
+  const physBendY = plat.physics?.bendOffset ?? 0;
+  const x = plat.x + jitterX + illX;
+  const y = plat.y + jitterY + illY + physBendY;
   const { w, h } = plat;
   const bevel = 6;
 
   ctx.save();
 
+  // Visual-only optical illusion scaling, fading, and physical tilting
+  const tiltRad = plat.physics?.tiltAngle ?? 0;
+  const visScaleX = illusionTransform?.scaleX ?? 1;
+  const visScaleY = illusionTransform?.scaleY ?? 1;
+  if (Math.abs(tiltRad) > 0.002 || Math.abs(visScaleX - 1) > 0.002 || Math.abs(visScaleY - 1) > 0.002) {
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    ctx.translate(cx, cy);
+    if (Math.abs(tiltRad) > 0.002) ctx.rotate(tiltRad);
+    if (Math.abs(visScaleX - 1) > 0.002 || Math.abs(visScaleY - 1) > 0.002) {
+      ctx.scale(visScaleX, visScaleY);
+    }
+    ctx.translate(-cx, -cy);
+  }
+
+  if (illusionTransform && illusionTransform.alpha < 0.99) {
+    ctx.globalAlpha *= illusionTransform.alpha;
+  }
+
   if (plat.kind === 'temp_safe' && plat.phaseFraction !== undefined && plat.phaseFraction > 0.72) {
-    ctx.globalAlpha = 0.45 + Math.sin(time * 36) * 0.4;
+    ctx.globalAlpha *= 0.45 + Math.sin(time * 36) * 0.4;
   }
 
   let topCol = theme.platTop;
   let frontCol = theme.platFront;
   let trimCol = theme.platTrim;
+
+  if (plat.physics?.physicsVariant === 'slippery') {
+    topCol = '#38bdf8';
+    frontCol = '#0c4a6e';
+    trimCol = '#bae6fd';
+  } else if (plat.physics?.physicsVariant === 'bouncy') {
+    topCol = '#10b981';
+    frontCol = '#064e3b';
+    trimCol = '#facc15';
+  }
 
   if (!isDisguisedIdle) {
     if (plat.kind === 'crumble' || plat.kind === 'hidden_hole') {
@@ -1107,7 +1258,21 @@ function draw25DPlatform(
     ctx.fillRect(x + w / 2 - coreW / 2, y + Math.min(h - 4, 6), coreW, 2.5);
   }
 
-  // Dramatic reveal flash
+  // Dramatic reveal flash & X.4 fake_safe_visual calm shimmer
+  if (illusionTransform && illusionTransform.preWarningGlow > 0.02) {
+    ctx.fillStyle = `rgba(34, 255, 136, ${illusionTransform.preWarningGlow * 0.28})`;
+    ctx.fillRect(x, y, w, 4);
+  }
+  if (plat.physics?.physicsVariant === 'slippery') {
+    ctx.fillStyle = 'rgba(224, 242, 254, 0.42)';
+    ctx.fillRect(x + 4, y + 1, Math.max(4, w - 8), 2);
+  } else if (plat.physics?.physicsVariant === 'bouncy') {
+    const bounceLift = plat.physics.bounceAnimTimer > 0 ? Math.sin(plat.physics.bounceAnimTimer * 28) * 3 : 0;
+    ctx.fillStyle = '#facc15';
+    const mid = x + w / 2;
+    ctx.fillRect(mid - 16, y - 2 - bounceLift, 32, 3);
+  }
+
   if (plat.revealFlash > 0) {
     ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(0.65, plat.revealFlash * 1.8)})`;
     ctx.fillRect(x, y, w, h);
@@ -1630,4 +1795,196 @@ function drawPlayerCharacter(
     victoryStyle: player.victoryStyle,
     victoryTime: player.victoryTime,
   });
+}
+
+function drawMovingBackgroundVection(
+  ctx: CanvasRenderingContext2D,
+  time: number,
+  vectionVx: number,
+  theme: WorldTheme
+): void {
+  ctx.save();
+  ctx.strokeStyle = theme.primaryAccent;
+  ctx.globalAlpha = 0.08;
+  ctx.lineWidth = 22;
+  const spacing = 120;
+  const shift = (((time * vectionVx) % spacing) + spacing) % spacing;
+  for (let x = -spacing + shift; x < VIEWPORT_WIDTH + spacing; x += spacing) {
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x + 85, VIEWPORT_HEIGHT);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawGravityZone(
+  ctx: CanvasRenderingContext2D,
+  gz: GravityZoneDef,
+  time: number,
+  motionEffects: boolean
+): void {
+  const variant =
+    gz.variant ??
+    (gz.gravityScale < 0
+      ? 'invert'
+      : gz.gravityScale < 0.85
+        ? 'low_gravity'
+        : gz.gravityScale > 1.15
+          ? 'high_gravity'
+          : 'gravity_illusion');
+
+  const rgb =
+    variant === 'low_gravity'
+      ? '56, 189, 248'
+      : variant === 'high_gravity'
+        ? '249, 115, 22'
+        : variant === 'gravity_illusion'
+          ? '192, 132, 252'
+          : '34, 255, 136';
+
+  const grad = ctx.createLinearGradient(gz.x, gz.y, gz.x, gz.y + gz.h);
+  grad.addColorStop(0, `rgba(${rgb}, 0.14)`);
+  grad.addColorStop(0.5, `rgba(${rgb}, 0.04)`);
+  grad.addColorStop(1, `rgba(${rgb}, 0.12)`);
+  ctx.fillStyle = grad;
+  ctx.fillRect(gz.x, gz.y, gz.w, gz.h);
+
+  ctx.strokeStyle = `rgba(${rgb}, 0.38)`;
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([7, 7]);
+  ctx.strokeRect(gz.x, gz.y, gz.w, gz.h);
+  ctx.setLineDash([]);
+
+  if (motionEffects) {
+    ctx.strokeStyle = `rgba(${rgb}, 0.28)`;
+    const downward = variant === 'high_gravity';
+    for (let i = 0; i < 4; i++) {
+      const lx = gz.x + ((i + 0.5) / 4) * gz.w;
+      const offset = (time * (downward ? 130 : 90) + i * 75) % gz.h;
+      const ly = downward ? gz.y + offset : gz.y + gz.h - offset;
+      ctx.beginPath();
+      ctx.moveTo(lx, ly);
+      ctx.lineTo(lx, downward ? Math.min(gz.y + gz.h, ly + 22) : Math.max(gz.y, ly - 22));
+      ctx.stroke();
+    }
+  }
+
+  if (gz.label) {
+    ctx.fillStyle = `rgba(${rgb}, 0.9)`;
+    ctx.font = '600 12px "Hind Siliguri", sans-serif';
+    ctx.textAlign = 'center';
+    const arrow = variant === 'high_gravity' ? '↓' : '↑';
+    ctx.fillText(`${arrow} ${gz.label} ${arrow}`, gz.x + gz.w / 2, gz.y + 22);
+  }
+}
+
+function drawDuplicateGhostPlatform(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  theme: WorldTheme,
+  t: number
+): void {
+  ctx.save();
+  ctx.globalAlpha = 0.34 + Math.sin(t * 3.1) * 0.1;
+  ctx.fillStyle = theme.platFront;
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = theme.platTrim;
+  ctx.lineWidth = 1.2;
+  ctx.setLineDash([6, 4]);
+  ctx.strokeRect(x, y, w, h);
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
+function drawFalseVisualExit(
+  ctx: CanvasRenderingContext2D,
+  fe: { x: number; y: number; w: number; h: number; dissolveAlpha: number },
+  time: number
+): void {
+  ctx.save();
+  ctx.globalAlpha = fe.dissolveAlpha * 0.85;
+  const cx = fe.x + fe.w / 2;
+  const cy = fe.y + fe.h / 2;
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([4, 4]);
+  ctx.strokeRect(fe.x, fe.y, fe.w, fe.h);
+  ctx.setLineDash([]);
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+  ctx.fillRect(fe.x + 2, fe.y + 2, fe.w - 4, fe.h - 4);
+  ctx.translate(cx, cy);
+  ctx.rotate(time * 2.8);
+  ctx.strokeStyle = '#e879f9';
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 8, 15, 0, 0, Math.PI * 1.4);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawPhysicsObject(
+  ctx: CanvasRenderingContext2D,
+  obj: RuntimePhysicsObject,
+  allowBloom: boolean
+): void {
+  ctx.save();
+  ctx.translate(obj.x, obj.y);
+  ctx.scale(obj.squashX, obj.squashY);
+
+  if (obj.kind === 'bouncy_orb') {
+    if (allowBloom) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillStyle = 'rgba(34, 255, 136, 0.28)';
+      ctx.beginPath();
+      ctx.arc(0, 0, obj.radius * 1.65, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    const grad = ctx.createRadialGradient(-3, -3, 2, 0, 0, obj.radius);
+    grad.addColorStop(0, '#bbf7d0');
+    grad.addColorStop(0.65, '#22c55e');
+    grad.addColorStop(1, '#14532d');
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(0, 0, obj.radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#86efac';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  } else if (obj.kind === 'ricochet_crate') {
+    ctx.rotate(obj.rot * 0.35);
+    const s = obj.radius * 1.75;
+    ctx.fillStyle = '#3b0764';
+    ctx.fillRect(-s / 2, -s / 2, s, s);
+    ctx.strokeStyle = '#e879f9';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(-s / 2, -s / 2, s, s);
+    ctx.fillStyle = '#facc15';
+    ctx.fillRect(-3, -3, 6, 6);
+  } else {
+    // Rolling boulder
+    ctx.rotate(obj.rot);
+    ctx.fillStyle = '#57534e';
+    ctx.beginPath();
+    ctx.arc(0, 0, obj.radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#d6d3d1';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    // Facet spokes to make rolling unmistakable
+    ctx.strokeStyle = '#292524';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(-obj.radius * 0.7, 0);
+    ctx.lineTo(obj.radius * 0.7, 0);
+    ctx.moveTo(0, -obj.radius * 0.7);
+    ctx.lineTo(0, obj.radius * 0.7);
+    ctx.stroke();
+  }
+
+  ctx.restore();
 }

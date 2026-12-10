@@ -15,6 +15,7 @@ import { OfflineIndicator } from './components/PWAInstallButton';
 import { RecordsModal } from './components/RecordsModal';
 import { SettingsModal } from './components/SettingsModal';
 import { TitleScreen } from './components/TitleScreen';
+import { CinematicLogoIntro } from './components/CinematicLogoIntro';
 import { TouchControls } from './components/TouchControls';
 import { VictoryOverlay } from './components/VictoryOverlay';
 import { soundEngine } from './game/audio';
@@ -39,6 +40,7 @@ import type {
 const STORAGE_NAME_KEY = 'matha_gorom_player_name';
 const STORAGE_PROGRESS_KEY = 'matha_gorom_progress';
 const STORAGE_SETTINGS_KEY = 'matha_gorom_settings';
+const STORAGE_INTRO_SEEN_KEY = 'matha_gorom_logo_intro_seen_v1';
 
 const DEFAULT_PROGRESS: PlayerProgress = {
   unlockedLevel: 1,
@@ -116,6 +118,15 @@ export default function App() {
   });
   const [progress, setProgress] = useState<PlayerProgress>(loadStoredProgress);
   const [settings, setSettings] = useState<GameSettings>(getInitialSettings);
+  const [showCinematicIntro, setShowCinematicIntro] = useState<boolean>(() => {
+    try {
+      const seen = localStorage.getItem(STORAGE_INTRO_SEEN_KEY) === '1';
+      return !seen || Boolean(getInitialSettings().alwaysPlayLogoIntro);
+    } catch {
+      return false;
+    }
+  });
+  const [suppressTitleGreeting, setSuppressTitleGreeting] = useState(false);
 
   const [currentLevelId, setCurrentLevelId] = useState<number>(1);
   const [runDeaths, setRunDeaths] = useState<number>(0);
@@ -241,6 +252,8 @@ export default function App() {
 
     if (!settings.musicEnabled || (isTouchDevice && isPortrait)) {
       soundEngine.stopMusic();
+    } else if (showCinematicIntro && screen === 'TITLE_MENU') {
+      soundEngine.playIntroMusic();
     } else if (screen === 'FINAL_VICTORY' || (screen === 'PLAYING' && levelClearData !== null)) {
       homeVoiceEngine.deactivate();
       soundEngine.playVictoryMusic();
@@ -252,7 +265,7 @@ export default function App() {
     } else {
       soundEngine.stopMusic();
     }
-  }, [settings, screen, returnScreen, levelClearData, isTouchDevice, isPortrait]);
+  }, [settings, screen, returnScreen, levelClearData, isTouchDevice, isPortrait, showCinematicIntro]);
 
   const handleEngineDeath = useCallback((payload: DeathEventPayload) => {
     setDeathOverlay(payload);
@@ -581,8 +594,37 @@ export default function App() {
 
   return (
     <main className="relative w-screen h-[100dvh] bg-[#06060a] text-zinc-100 overflow-hidden select-none">
+      {/* Cinematic Running Character Logo Intro (First Launch or Settings Replay) */}
+      {screen === 'TITLE_MENU' && showCinematicIntro && (
+        <CinematicLogoIntro
+          playerName={playerName}
+          playerStats={{
+            unlockedLevel: progress.unlockedLevel,
+            totalDeaths: progress.totalDeaths,
+            completedCount: progress.completedLevels.length,
+          }}
+          sfxEnabled={settings.sfxEnabled}
+          musicEnabled={settings.musicEnabled}
+          voiceEnabled={settings.voiceEnabled}
+          voiceLanguage={settings.voiceLanguage}
+          voiceVolume={settings.voiceVolume}
+          screenShake={settings.screenShake}
+          graphics={settings.graphics}
+          onComplete={(deliveredVoice) => {
+            try {
+              localStorage.setItem(STORAGE_INTRO_SEEN_KEY, '1');
+            } catch {
+              // ignore
+            }
+            setReturningToHome(true);
+            setSuppressTitleGreeting(deliveredVoice);
+            setShowCinematicIntro(false);
+          }}
+        />
+      )}
+
       {/* Title Screen */}
-      {screen === 'TITLE_MENU' && (
+      {screen === 'TITLE_MENU' && !showCinematicIntro && (
         <TitleScreen
           playerName={playerName}
           playerStats={{
@@ -596,6 +638,7 @@ export default function App() {
           voiceLanguage={settings.voiceLanguage}
           voiceVolume={settings.voiceVolume}
           returningFromGame={returningToHome}
+          suppressInitialGreeting={suppressTitleGreeting}
           onStart={handleStartFromTitle}
           onOpenLevelSelect={() => {
             setReturningToHome(true);
@@ -908,6 +951,12 @@ export default function App() {
             setProgress(DEFAULT_PROGRESS);
             setCurrentLevelId(1);
             setRunDeaths(0);
+          }}
+          onReplayLogoIntro={() => {
+            soundEngine.unlock();
+            setSuppressTitleGreeting(false);
+            setScreen('TITLE_MENU');
+            setShowCinematicIntro(true);
           }}
           onClose={() => setScreen(returnScreen)}
         />

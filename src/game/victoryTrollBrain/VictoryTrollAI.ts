@@ -1,3 +1,4 @@
+import { soundEngine } from '../audio';
 import type { VictoryAnimationStyle, VictoryCharacterReaction, VoiceLanguageMode } from '../types';
 import {
   BengaliSpeechGenerator,
@@ -129,6 +130,7 @@ export class VictoryTrollAI {
 
     const elapsedSec = (performance.now() - this.sessionStartMs) / 1000;
     this.emotionController.setTargetEmotion(generated.emotion, elapsedSec);
+    soundEngine.playCharacterReaction(generated.emotion);
 
     this.latestSnapshot = {
       status: 'ready',
@@ -180,6 +182,17 @@ export class VictoryTrollAI {
   setVolume(vol: number): void {
     this.lastVoiceSettings.volume = vol;
     this.speechGenerator.setVolume(vol);
+  }
+
+  triggerInteractiveReaction(): VictoryCharacterReaction {
+    const elapsedSec = Math.max(0, (performance.now() - this.sessionStartMs) / 1000);
+    const mood = this.emotionController.triggerInteractiveTap(elapsedSec);
+    if (this.speechGenerator.isPlaying()) {
+      soundEngine.playMascotTap();
+    } else {
+      soundEngine.playCharacterReaction(mood);
+    }
+    return mood;
   }
 
   sampleAnimationFrame(dt: number, elapsedSec: number): {
