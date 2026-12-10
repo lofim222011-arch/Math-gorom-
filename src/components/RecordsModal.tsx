@@ -112,6 +112,7 @@ export function RecordsModal({ playerName, progress, onClose }: RecordsModalProp
               {levelItems.map((lvl) => {
                 const completed = progress.completedLevels.includes(lvl.id);
                 const best = progress.bestDeathsPerLevel[lvl.id];
+                const bestTime = progress.bestTimePerLevel?.[lvl.id];
                 return (
                   <div
                     key={lvl.id}
@@ -131,7 +132,9 @@ export function RecordsModal({ playerName, progress, onClose }: RecordsModalProp
                         completed ? 'text-[#22ff88]' : 'text-zinc-500'
                       }`}
                     >
-                      {completed && best !== undefined ? `${best} মৃত্যু` : 'বাকি'}
+                      {completed && best !== undefined
+                        ? `${best} মৃত্যু${bestTime !== undefined ? ` · ${bestTime.toFixed(1)}s` : ''}`
+                        : 'বাকি'}
                     </span>
                   </div>
                 );

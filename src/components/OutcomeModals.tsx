@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   RotateCcw,
   Trophy,
@@ -11,6 +11,7 @@ import {
   Skull,
   RefreshCw,
 } from 'lucide-react';
+import { drawMascotCharacter } from '../game/character';
 import type { DeathEventPayload, PlayerProgress, PrankPresentationStyle } from '../game/types';
 
 interface DeathTrollOverlayProps {
@@ -359,25 +360,86 @@ export function FinalVictoryModal({
   onLevelSelect,
   onMainMenu,
 }: FinalVictoryModalProps) {
+  const mascotRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const canvas = mascotRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    let rafId = 0;
+    const start = performance.now();
+    const renderMascot = (now: number) => {
+      const t = (now - start) / 1000;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      const glow = ctx.createRadialGradient(54, 82, 4, 54, 82, 40);
+      glow.addColorStop(0, 'rgba(250, 204, 21, 0.38)');
+      glow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.ellipse(54, 82, 40, 13, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.save();
+      ctx.translate(54, 84);
+      ctx.scale(1.9, 1.9);
+      drawMascotCharacter(ctx, {
+        x: 0,
+        y: 0,
+        time: t,
+        facing: 1,
+        animState: 'victory',
+        runCycle: t * 4,
+        scaleX: 1,
+        scaleY: 1,
+        gravityScale: 1,
+        leanAngle: 0,
+        controlsReversed: false,
+        allowBloom: true,
+        eyeMood: 'victory',
+        energyPulse: 0.72,
+        victoryStyle: 'legendary_victory',
+        victoryTime: t,
+      });
+      ctx.restore();
+      rafId = window.requestAnimationFrame(renderMascot);
+    };
+    rafId = window.requestAnimationFrame(renderMascot);
+    return () => window.cancelAnimationFrame(rafId);
+  }, []);
+
   return (
     <div className="fixed inset-0 z-50 bg-[#06060a]/88 backdrop-blur-lg flex items-center justify-center p-4">
-      <div className="relative w-full max-w-lg rounded-2xl glass-panel border border-[#22ff88]/55 p-6 sm:p-8 text-center animate-liquid-enter overflow-hidden">
+      <div className="relative w-full max-w-lg rounded-2xl glass-panel border border-[#facc15]/60 p-5 sm:p-7 text-center animate-liquid-enter overflow-hidden">
         <div
-          className="pointer-events-none absolute -top-20 left-1/2 -translate-x-1/2 w-64 h-36 rounded-full bg-[#22ff88]/20 blur-3xl"
+          className="pointer-events-none absolute -top-20 left-1/2 -translate-x-1/2 w-72 h-36 rounded-full bg-[#facc15]/25 blur-3xl"
           aria-hidden="true"
         />
-        <div className="relative w-14 h-14 rounded-2xl bg-[#22ff88]/15 border border-[#22ff88]/40 flex items-center justify-center mx-auto">
-          <Trophy className="w-7 h-7 text-[#22ff88]" />
+
+        <div className="relative flex flex-col items-center">
+          <h2 className="font-display font-black tracking-[0.08em] text-3xl sm:text-4xl uppercase victory-3d-text animate-victory-slam animate-victory-shimmer">
+            VICTORY!
+          </h2>
+          <canvas
+            ref={mascotRef}
+            width={108}
+            height={102}
+            className="mt-1 block"
+            aria-label="চূড়ান্ত বিজয়ী হিরো"
+          />
         </div>
 
-        <h2 className="relative text-2xl sm:text-3xl font-extrabold text-white mt-4 text-balance">
+        <h3 className="relative text-xl sm:text-2xl font-extrabold text-white mt-1 text-balance">
           বস জয় করলি, <span className="text-[#22ff88]">{playerName}</span>!
-        </h2>
-        <p className="relative text-sm sm:text-base text-zinc-300 mt-2">
-          অবিশ্বাস্য! প্রথম ২০টি লেভেলের সব ফাঁদ পেরিয়েছিস—কিন্তু আসল <strong className="text-[#a855f7]">অনন্ত জগৎ (লেভেল ২১+)</strong> এখন খোলা!
+        </h3>
+        <p className="relative text-sm text-zinc-300 mt-1.5">
+          অবিশ্বাস্য! প্রথম ২০টি লেভেলের সব ফাঁদ পেরিয়েছিস—কিন্তু আসল{' '}
+          <strong className="text-[#a855f7]">অনন্ত জগৎ (লেভেল ২১+)</strong> এখন তোর জন্য অপেক্ষা করছে!
         </p>
 
-        <div className="relative mt-5 grid grid-cols-3 gap-3 text-center">
+        <div className="relative mt-4 grid grid-cols-3 gap-3 text-center">
           <div className="rounded-xl glass-subcard p-3 border border-white/10">
             <p className="text-xs text-zinc-400">এই রানের মৃত্যু</p>
             <p className="text-xl font-bold font-mono-tabular text-[#ff2e4c] mt-1">{runDeaths}</p>
@@ -394,11 +456,11 @@ export function FinalVictoryModal({
           </div>
         </div>
 
-        <div className="relative mt-6 flex flex-col gap-2.5">
+        <div className="relative mt-5 flex flex-col gap-2.5">
           <button
             type="button"
             onClick={onContinueInfinite}
-            className="w-full py-3.5 px-5 rounded-xl bg-[#22ff88] hover:bg-[#4aff9e] active:scale-[0.98] text-[#08080c] font-extrabold text-base flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap"
+            className="w-full py-3.5 px-5 rounded-xl bg-gradient-to-r from-[#22ff88] via-[#4ade80] to-[#facc15] hover:brightness-110 active:scale-[0.98] text-[#08080c] font-extrabold text-base flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap"
           >
             <InfinityIcon className="w-5 h-5" />
             <span>অনন্ত মোড চালাও (লেভেল ২১+)</span>

@@ -92,15 +92,17 @@ function mulberry32(seed: number): () => number {
 }
 
 function pickPersonality(levelId: number): PersonalityDef {
-  const tier = getDifficultyTier(levelId);
+  const safeId = Number.isFinite(levelId) ? Math.max(1, Math.floor(levelId)) : 1;
+  const tier = getDifficultyTier(safeId);
   const pool =
     tier.id === 'beginner_troll'
       ? PERSONALITIES.slice(0, 4)
       : PERSONALITIES;
-  const idx = (levelId * 5 + Math.floor(levelId / 7)) % pool.length;
-  const prevIdx = ((levelId - 1) * 5 + Math.floor((levelId - 1) / 7)) % pool.length;
-  const finalIdx = idx === prevIdx ? (idx + 1) % pool.length : idx;
-  return pool[finalIdx];
+  const len = Math.max(1, pool.length);
+  const idx = (((safeId * 5 + Math.floor(safeId / 7)) % len) + len) % len;
+  const prevIdx = ((((safeId - 1) * 5 + Math.floor((safeId - 1) / 7)) % len) + len) % len;
+  const finalIdx = idx === prevIdx ? (idx + 1) % len : idx;
+  return pool[finalIdx] ?? pool[0];
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -149,8 +151,40 @@ export function validateAndRepairLevel(level: LevelDef): LevelDef {
   const MAX_GAP = 165;
   const MAX_CLIMB = 92;
 
+  // 0. Sanitize dimensions & deduplicate platform IDs to guarantee zero corrupted/NaN geometry
+  const seenPlatIds = new Set<string>();
+  level.platforms = level.platforms.filter((p) => {
+    if (!p || !p.id || seenPlatIds.has(p.id)) return false;
+    if (![p.x, p.y, p.w, p.h].every(Number.isFinite) || p.w < 8 || p.h < 8) return false;
+    seenPlatIds.add(p.id);
+    return true;
+  });
+
+  // Guarantee solid support beneath active spawn position
+  const hasSpawnSupport = level.platforms.some(
+    (p) =>
+      p.kind !== 'fake_solid' &&
+      p.kind !== 'invisible_block' &&
+      p.kind !== 'falling_trap' &&
+      p.x <= level.spawn.x + 28 &&
+      p.x + p.w >= level.spawn.x - 4 &&
+      p.y >= level.spawn.y + 16 &&
+      p.y <= level.spawn.y + 96
+  );
+  if (!hasSpawnSupport) {
+    level.platforms.unshift({
+      id: `spawn_pad_${level.id}_${Math.round(level.spawn.x)}`,
+      x: Math.max(10, Math.round(level.spawn.x - 48)),
+      y: Math.round(level.spawn.y + 36),
+      w: 140,
+      h: 48,
+      kind: 'solid',
+    });
+  }
+
   // 1. Spawn safety guarantee: never allow a hazard directly overlapping spawn
   level.hazards = level.hazards.filter((h) => {
+    if (![h.x, h.y, h.w, h.h].every(Number.isFinite) || h.w <= 0 || h.h <= 0) return false;
     const nearSpawnX = h.x + h.w > level.spawn.x - 16 && h.x < level.spawn.x + 68;
     const nearSpawnY = Math.abs(h.y - (level.spawn.y + 24)) < 58;
     return !(nearSpawnX && nearSpawnY && h.kind !== 'fake_spike');

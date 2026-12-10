@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 interface TouchControlsProps {
   opacity: number;
@@ -22,6 +22,39 @@ export function TouchControls({
   const joyPointerIdRef = useRef<number | null>(null);
   const jumpPointerIdRef = useRef<number | null>(null);
   const lastHapticDirRef = useRef<number>(0);
+
+  const onAxisChangeRef = useRef(onAxisChange);
+  onAxisChangeRef.current = onAxisChange;
+  const onJumpChangeRef = useRef(onJumpChange);
+  onJumpChangeRef.current = onJumpChange;
+
+  const resetAllTouchInputs = useCallback(() => {
+    joyPointerIdRef.current = null;
+    jumpPointerIdRef.current = null;
+    lastHapticDirRef.current = 0;
+    setKnob({ x: 0, y: 0, active: false });
+    setJumpPressed(false);
+    onAxisChangeRef.current(0);
+    onJumpChangeRef.current(false);
+  }, []);
+
+  useEffect(() => {
+    const handleGlobalRelease = () => {
+      resetAllTouchInputs();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        resetAllTouchInputs();
+      }
+    };
+    window.addEventListener('blur', handleGlobalRelease);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('blur', handleGlobalRelease);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      resetAllTouchInputs();
+    };
+  }, [resetAllTouchInputs]);
 
   const triggerHaptic = (ms: number) => {
     if (!hapticsEnabled) return;
@@ -69,11 +102,25 @@ export function TouchControls({
     onAxisChange(axisX);
   };
 
+  const releaseJoystick = (pointerId?: number) => {
+    if (pointerId !== undefined && joyPointerIdRef.current !== pointerId) return;
+    joyPointerIdRef.current = null;
+    lastHapticDirRef.current = 0;
+    setKnob({ x: 0, y: 0, active: false });
+    onAxisChange(0);
+  };
+
   const handleJoyDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
-    if (joyPointerIdRef.current !== null) return;
+    if (joyPointerIdRef.current !== null && joyPointerIdRef.current !== e.pointerId) {
+      releaseJoystick();
+    }
     joyPointerIdRef.current = e.pointerId;
-    e.currentTarget.setPointerCapture?.(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // ignore if browser disallows capture
+    }
     triggerHaptic(10);
     updateJoystickFromClient(e.clientX, e.clientY);
   };
@@ -87,17 +134,27 @@ export function TouchControls({
   const handleJoyUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (joyPointerIdRef.current !== e.pointerId) return;
     e.preventDefault();
-    joyPointerIdRef.current = null;
-    lastHapticDirRef.current = 0;
-    setKnob({ x: 0, y: 0, active: false });
-    onAxisChange(0);
+    releaseJoystick(e.pointerId);
+  };
+
+  const releaseJump = (pointerId?: number) => {
+    if (pointerId !== undefined && jumpPointerIdRef.current !== pointerId) return;
+    jumpPointerIdRef.current = null;
+    setJumpPressed(false);
+    onJumpChange(false);
   };
 
   const handleJumpDown = (e: React.PointerEvent<HTMLButtonElement>) => {
     e.preventDefault();
-    if (jumpPointerIdRef.current !== null) return;
+    if (jumpPointerIdRef.current !== null && jumpPointerIdRef.current !== e.pointerId) {
+      releaseJump();
+    }
     jumpPointerIdRef.current = e.pointerId;
-    e.currentTarget.setPointerCapture?.(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    } catch {
+      // ignore if browser disallows capture
+    }
     setJumpPressed(true);
     triggerHaptic(14);
     onJumpChange(true);
@@ -106,9 +163,7 @@ export function TouchControls({
   const handleJumpUp = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (jumpPointerIdRef.current !== e.pointerId) return;
     e.preventDefault();
-    jumpPointerIdRef.current = null;
-    setJumpPressed(false);
-    onJumpChange(false);
+    releaseJump(e.pointerId);
   };
 
   const activeDir = knob.x < -10 ? 'left' : knob.x > 10 ? 'right' : 'neutral';
@@ -130,6 +185,7 @@ export function TouchControls({
         onPointerMove={handleJoyMove}
         onPointerUp={handleJoyUp}
         onPointerCancel={handleJoyUp}
+        onLostPointerCapture={handleJoyUp}
         role="slider"
         aria-label="মুভমেন্ট জয়স্টিক"
         aria-valuetext={activeDir}
@@ -181,6 +237,7 @@ export function TouchControls({
         onPointerDown={handleJumpDown}
         onPointerUp={handleJumpUp}
         onPointerCancel={handleJumpUp}
+        onLostPointerCapture={handleJumpUp}
         style={{
           transform: jumpPressed ? 'scale(0.91)' : 'scale(1)',
         }}

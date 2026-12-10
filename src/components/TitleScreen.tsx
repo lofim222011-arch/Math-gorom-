@@ -21,6 +21,11 @@ import { LegendaryLogo } from './LegendaryLogo';
 
 interface TitleScreenProps {
   playerName: string;
+  playerStats?: {
+    unlockedLevel: number;
+    totalDeaths: number;
+    completedCount: number;
+  };
   sfxEnabled: boolean;
   musicEnabled: boolean;
   voiceEnabled: boolean;
@@ -132,6 +137,7 @@ function LiquidButton({
 
 export function TitleScreen({
   playerName,
+  playerStats,
   sfxEnabled,
   musicEnabled,
   voiceEnabled,
@@ -156,6 +162,7 @@ export function TitleScreen({
   const mascotBoundsRef = useRef({ x: 0, y: 0, r: 90 });
   const earBoundsRef = useRef({ leftX: 0, rightX: 0, y: 0, r: 34 });
   const lastEarTapAtRef = useRef(0);
+  const isMicActiveRef = useRef(false);
   const recognitionRef = useRef<{ abort: () => void } | null>(null);
   const micTimerRef = useRef<number | null>(null);
   const ripplesRef = useRef<CanvasRipple[]>([]);
@@ -170,7 +177,7 @@ export function TitleScreen({
     quipTimeoutRef.current = window.setTimeout(() => setMascotQuip(null), durationMs);
   }, []);
 
-  // Sync voice config immediately on prop changes
+  // Sync voice config & player context immediately on prop changes
   useEffect(() => {
     homeVoiceEngine.setConfig({
       enabled: voiceEnabled,
@@ -179,9 +186,14 @@ export function TitleScreen({
     });
   }, [voiceEnabled, voiceLanguage, voiceVolume]);
 
-  // Strict Home Screen Character Brain + Bilingual Voice Lifecycle
+  useEffect(() => {
+    homeCharacterBrain.setContext(playerName, playerStats);
+  }, [playerName, playerStats]);
+
+  // Strict Home Screen Character Brain + Unified AI Voice Lifecycle
   useEffect(() => {
     homeCharacterBrain.start();
+    homeCharacterBrain.setContext(playerName, playerStats);
     homeVoiceEngine.activate();
     homeVoiceEngine.setConfig({
       enabled: voiceEnabled,
@@ -190,17 +202,18 @@ export function TitleScreen({
     });
 
     const unsubVoice = homeVoiceEngine.subscribe((res) => {
-      showMascotQuip(res.text, 2900);
+      showMascotQuip(res.text, 3400);
       homeCharacterBrain.syncVoiceCue(res.line.emotion, res.line.poseHint);
     });
 
     greetTimeoutRef.current = window.setTimeout(() => {
       if (homeVoiceEngine.isHomeActive()) {
-        homeVoiceEngine.triggerGreeting();
+        void homeCharacterBrain.triggerAIGreeting(returningFromGame);
       }
-    }, returningFromGame ? 380 : 680);
+    }, returningFromGame ? 380 : 640);
 
     return () => {
+      isMicActiveRef.current = false;
       if (greetTimeoutRef.current) {
         window.clearTimeout(greetTimeoutRef.current);
         greetTimeoutRef.current = null;
@@ -247,6 +260,7 @@ export function TitleScreen({
   }, [musicEnabled]);
 
   const navigateWithTransition = useCallback((cb: () => void) => {
+    isMicActiveRef.current = false;
     if (micTimerRef.current) {
       window.clearTimeout(micTimerRef.current);
       micTimerRef.current = null;
@@ -374,8 +388,8 @@ export function TitleScreen({
       earBoundsRef.current = {
         leftX: stageX - 10.5 * charScale,
         rightX: stageX + 10.5 * charScale,
-        y: stageY - 25.5 * charScale,
-        r: Math.max(28, 12 * charScale),
+        y: stageY - 27.5 * charScale,
+        r: Math.max(30, 12.5 * charScale),
       };
 
       // Subtle drifting dark atmospheric mist behind pedestal
@@ -564,6 +578,7 @@ export function TitleScreen({
         personalityBlend: brainCmd.personalityBlend,
         energyPulse: boost,
         mouthOpen: speechState.mouthOpen,
+        isListening: brainCmd.isListening,
       });
       ctx.restore();
 
@@ -685,15 +700,12 @@ export function TitleScreen({
     [showMascotQuip]
   );
 
-  const activateEarMicrophone = useCallback(
+  const toggleEarMicrophone = useCallback(
     (hitX: number, hitY: number) => {
       soundEngine.unlock();
       soundEngine.playMascotTap();
       spawnTouchBurst(hitX, hitY, true);
       setLogoSyncPulse((k) => k + 1);
-
-      const promptQuip = homeCharacterBrain.onEarDoubleTap();
-      showMascotQuip(promptQuip, 3200);
 
       if (micTimerRef.current) {
         window.clearTimeout(micTimerRef.current);
@@ -708,13 +720,21 @@ export function TitleScreen({
         recognitionRef.current = null;
       }
 
+      // If mic is already active, double-tapping the ear deactivates it
+      if (isMicActiveRef.current) {
+        isMicActiveRef.current = false;
+        const offQuip = homeCharacterBrain.onEarDoubleTap(false);
+        showMascotQuip(offQuip, 2400);
+        return;
+      }
+
       const w = window as unknown as {
         SpeechRecognition?: new () => {
           lang: string;
           interimResults: boolean;
           maxAlternatives: number;
           onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-          onerror: (() => void) | null;
+          onerror: ((ev?: { error?: string }) => void) | null;
           onend: (() => void) | null;
           start: () => void;
           abort: () => void;
@@ -724,7 +744,7 @@ export function TitleScreen({
           interimResults: boolean;
           maxAlternatives: number;
           onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
-          onerror: (() => void) | null;
+          onerror: ((ev?: { error?: string }) => void) | null;
           onend: (() => void) | null;
           start: () => void;
           abort: () => void;
@@ -732,10 +752,29 @@ export function TitleScreen({
       };
 
       const RecCtor = w.SpeechRecognition || w.webkitSpeechRecognition;
-      if (!RecCtor) return;
+      if (!RecCtor) {
+        isMicActiveRef.current = false;
+        homeCharacterBrain.setListening(false);
+        showMascotQuip(
+          homeVoiceEngine.resolveEffectiveLanguage(voiceLanguage) === 'bn'
+            ? 'এই ব্রাউজারে মাইক্রোফোন সাপোর্ট নেই রে!'
+            : 'Voice input is not supported in this browser.',
+          2600
+        );
+        return;
+      }
 
-      micTimerRef.current = window.setTimeout(() => {
-        if (!homeVoiceEngine.isHomeActive()) return;
+      isMicActiveRef.current = true;
+      let startedRecognition = false;
+
+      const startRecognition = () => {
+        if (startedRecognition || !isMicActiveRef.current || !homeVoiceEngine.isHomeActive()) return;
+        startedRecognition = true;
+        if (micTimerRef.current) {
+          window.clearTimeout(micTimerRef.current);
+          micTimerRef.current = null;
+        }
+
         try {
           const rec = new RecCtor();
           rec.lang =
@@ -746,20 +785,66 @@ export function TitleScreen({
 
           rec.onresult = (ev) => {
             handled = true;
-            const transcript = ev.results?.[0]?.[0]?.transcript || '';
-            const reply = homeCharacterBrain.generateConversationalReply(transcript, playerName);
-            showMascotQuip(reply.displayText, 3600);
-            homeVoiceEngine.speakConversationalReply({
-              mappedLineId: reply.mappedLineId,
-              displayText: reply.displayText,
-              lang: reply.lang,
+            isMicActiveRef.current = false;
+            homeCharacterBrain.setListening(false);
+            const transcript = ev.results?.[0]?.[0]?.transcript?.trim() || '';
+            if (!homeVoiceEngine.isHomeActive()) return;
+
+            if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+              showMascotQuip(
+                homeVoiceEngine.resolveEffectiveLanguage(voiceLanguage) === 'bn'
+                  ? 'হুম, ভাবছি...'
+                  : 'Hmm, thinking...',
+                3200
+              );
+            }
+
+            void homeCharacterBrain.askCharacterAI(transcript, playerName).then((reply) => {
+              if (!homeVoiceEngine.isHomeActive()) return;
+              showMascotQuip(reply.displayText, 3800);
+              homeVoiceEngine.speakGeneratedLine({
+                text: reply.displayText,
+                emotion: reply.emotion,
+                poseHint: reply.pose,
+                lang: reply.lang,
+                category: 'chat_reply',
+              });
             });
           };
 
-          rec.onerror = () => {
-            if (!handled && homeVoiceEngine.isHomeActive()) {
-              const fallback = homeCharacterBrain.generateConversationalReply('', playerName);
-              showMascotQuip(fallback.displayText, 2800);
+          rec.onerror = (ev) => {
+            if (handled) return;
+            handled = true;
+            isMicActiveRef.current = false;
+            homeCharacterBrain.setListening(false);
+            if (!homeVoiceEngine.isHomeActive()) return;
+
+            const errCode = ev?.error || '';
+            const resolved = homeVoiceEngine.resolveEffectiveLanguage(voiceLanguage);
+            if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
+              showMascotQuip(
+                resolved === 'bn'
+                  ? 'মাইক্রোফোনের পারমিশন দে রে, না হলে শুনব কী করে!'
+                  : 'Please allow microphone access so I can hear you!',
+                3200
+              );
+            } else if (errCode === 'audio-capture') {
+              showMascotQuip(
+                resolved === 'bn' ? 'মাইক্রোফোন খুঁজে পাচ্ছি না!' : 'No microphone detected!',
+                2800
+              );
+            } else if (errCode !== 'aborted') {
+              void homeCharacterBrain.askCharacterAI('', playerName).then((fallback) => {
+                if (!homeVoiceEngine.isHomeActive()) return;
+                showMascotQuip(fallback.displayText, 3000);
+                homeVoiceEngine.speakGeneratedLine({
+                  text: fallback.displayText,
+                  emotion: fallback.emotion,
+                  poseHint: fallback.pose,
+                  lang: fallback.lang,
+                  category: 'chat_reply',
+                });
+              });
             }
           };
 
@@ -767,14 +852,37 @@ export function TitleScreen({
             if (recognitionRef.current === rec) {
               recognitionRef.current = null;
             }
+            if (!handled) {
+              isMicActiveRef.current = false;
+              homeCharacterBrain.setListening(false);
+            }
           };
 
           recognitionRef.current = rec;
           rec.start();
         } catch {
-          // Gracefully ignore if browser mic permission is unavailable
+          isMicActiveRef.current = false;
+          homeCharacterBrain.setListening(false);
+          showMascotQuip(
+            homeVoiceEngine.resolveEffectiveLanguage(voiceLanguage) === 'bn'
+              ? 'মাইক্রোফোন চালু করা যায়নি—পারমিশন চেক কর!'
+              : 'Could not start microphone—check permissions!',
+            2800
+          );
         }
-      }, 950);
+      };
+
+      const promptQuip = homeCharacterBrain.onEarDoubleTap(true, () => {
+        startRecognition();
+      });
+      showMascotQuip(promptQuip, 3400);
+
+      // Start immediately if voice muted/off; otherwise safety fallback if prompt audio stalls
+      const cfg = homeVoiceEngine.getConfig();
+      const fallbackDelayMs = !cfg.enabled || cfg.volume <= 0.01 ? 80 : 2800;
+      micTimerRef.current = window.setTimeout(() => {
+        startRecognition();
+      }, fallbackDelayMs);
     },
     [playerName, showMascotQuip, voiceLanguage]
   );
@@ -798,11 +906,12 @@ export function TitleScreen({
     );
     const now = Date.now();
     if (earDist <= ear.r) {
-      if (now - lastEarTapAtRef.current < 620) {
+      if (now - lastEarTapAtRef.current < 580) {
         lastEarTapAtRef.current = 0;
-        activateEarMicrophone(e.clientX, e.clientY);
+        toggleEarMicrophone(e.clientX, e.clientY);
         return;
       }
+      // Single tap on ear must never activate microphone
       lastEarTapAtRef.current = now;
     } else {
       lastEarTapAtRef.current = 0;

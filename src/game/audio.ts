@@ -1,9 +1,17 @@
-export type MusicTrackMode = 'menu' | 'gameplay';
+import type {
+  VictoryAnimationStyle,
+  VictoryCharacterReaction,
+  VoiceLanguageMode,
+} from './types';
+
+export type MusicTrackMode = 'menu' | 'gameplay' | 'victory';
 
 class SoundEngine {
   private ctx: AudioContext | null = null;
   private sfxEnabled = true;
+  private sfxVolume = 0.85;
   private musicEnabled = true;
+  private musicVolume = 0.85;
   private voiceEnabled = true;
 
   private musicMasterGain: GainNode | null = null;
@@ -14,9 +22,50 @@ class SoundEngine {
   private activeTrack: MusicTrackMode | null = null;
   private desiredTrack: MusicTrackMode | null = null;
   private musicDucking = false;
+  private lifecycleAttached = false;
+
+  private attachLifecycleListeners(): void {
+    if (this.lifecycleAttached || typeof window === 'undefined') return;
+    this.lifecycleAttached = true;
+
+    const tryResumeAudio = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      if (!this.ctx) return;
+      if (this.ctx.state === 'suspended') {
+        void this.ctx
+          .resume()
+          .then(() => {
+            if (this.musicEnabled && this.desiredTrack && this.activeTrack !== this.desiredTrack) {
+              this.startMusic(this.desiredTrack);
+            }
+          })
+          .catch(() => {});
+      } else if (
+        this.ctx.state === 'running' &&
+        this.musicEnabled &&
+        this.desiredTrack &&
+        this.activeTrack !== this.desiredTrack
+      ) {
+        this.startMusic(this.desiredTrack);
+      }
+    };
+
+    window.addEventListener('focus', tryResumeAudio);
+    window.addEventListener('pageshow', tryResumeAudio);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', tryResumeAudio);
+    }
+  }
 
   getSharedAudioContext(): AudioContext | null {
     return this.ensureCtx();
+  }
+
+  private getTargetMusicGain(): number {
+    const base = this.musicDucking ? 0.34 : 0.85;
+    return Math.max(0.0001, base * this.musicVolume);
   }
 
   setVoiceDucking(ducking: boolean): void {
@@ -26,7 +75,7 @@ class SoundEngine {
       return;
     }
     const now = this.ctx.currentTime;
-    const targetGain = ducking ? 0.36 : 0.85;
+    const targetGain = this.getTargetMusicGain();
     this.musicMasterGain.gain.cancelScheduledValues(now);
     this.musicMasterGain.gain.setValueAtTime(
       Math.max(0.0001, this.musicMasterGain.gain.value),
@@ -38,12 +87,14 @@ class SoundEngine {
   private ensureCtx(): AudioContext | null {
     if (typeof window === 'undefined') return null;
     try {
-      if (!this.ctx) {
+      this.attachLifecycleListeners();
+      if (!this.ctx || this.ctx.state === 'closed') {
         const AudioCtx =
           window.AudioContext ||
           (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
         if (!AudioCtx) return null;
         this.ctx = new AudioCtx();
+        this.musicMasterGain = null;
       }
       if (this.ctx.state === 'suspended') {
         void this.ctx.resume().catch(() => {});
@@ -78,17 +129,35 @@ class SoundEngine {
   }
 
   setThemeBaseHz(hz: number): void {
+    if (!Number.isFinite(hz)) return;
     this.musicBaseHz = Math.max(70, Math.min(180, hz));
   }
 
-  setPreferences(sfx: boolean, music: boolean, voice: boolean): void {
+  setPreferences(
+    sfx: boolean,
+    music: boolean,
+    voice: boolean,
+    sfxVolume = this.sfxVolume,
+    musicVolume = this.musicVolume
+  ): void {
     this.sfxEnabled = sfx;
     this.musicEnabled = music;
     this.voiceEnabled = voice;
-    if (!music) {
-      this.stopMusic(0.45);
+    this.sfxVolume = Math.max(0, Math.min(1, sfxVolume));
+    this.musicVolume = Math.max(0, Math.min(1, musicVolume));
+
+    if (!music || this.musicVolume <= 0.01) {
+      this.stopMusic(0.35);
     } else if (this.desiredTrack && this.activeTrack !== this.desiredTrack) {
       this.startMusic(this.desiredTrack);
+    } else if (this.ctx && this.musicMasterGain && this.musicInterval !== null) {
+      const now = this.ctx.currentTime;
+      this.musicMasterGain.gain.cancelScheduledValues(now);
+      this.musicMasterGain.gain.setValueAtTime(
+        Math.max(0.0001, this.musicMasterGain.gain.value),
+        now
+      );
+      this.musicMasterGain.gain.linearRampToValueAtTime(this.getTargetMusicGain(), now + 0.12);
     }
   }
 
@@ -100,26 +169,34 @@ class SoundEngine {
     volume = 0.14,
     delay = 0
   ): void {
-    if (!this.sfxEnabled) return;
+    if (!this.sfxEnabled || this.sfxVolume <= 0.01) return;
+    if (!Number.isFinite(freq) || !Number.isFinite(endFreq) || !Number.isFinite(duration) || duration <= 0) {
+      return;
+    }
     const ctx = this.ensureCtx();
     if (!ctx) return;
 
-    const now = ctx.currentTime + delay;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(freq, now);
-    if (endFreq !== freq) {
-      osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), now + duration);
-    }
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(volume, now + 0.012);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    try {
+      const now = ctx.currentTime + Math.max(0, delay);
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(Math.max(20, freq), now);
+      if (endFreq !== freq) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), now + duration);
+      }
+      const safeVol = Math.max(0.0002, Math.min(0.6, volume * this.sfxVolume));
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(safeVol, now + Math.min(0.012, duration * 0.4));
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
 
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + duration + 0.02);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + duration + 0.02);
+    } catch {
+      // Ignore transient WebAudio scheduling errors
+    }
   }
 
   playUiClick(): void {
@@ -158,15 +235,22 @@ class SoundEngine {
 
   playHunterEmerge(): void {
     // Deep subterranean rumble + soil/stone fracture crack
-    this.playTone(92, 42, 0.28, 'sawtooth', 0.17, 0);
-    this.playTone(185, 68, 0.2, 'triangle', 0.13, 0.02);
-    this.playTone(620, 1280, 0.12, 'square', 0.09, 0.04);
+    this.playTone(92, 42, 0.34, 'sawtooth', 0.16, 0);
+    this.playTone(185, 68, 0.24, 'triangle', 0.12, 0.03);
+    this.playTone(620, 1280, 0.14, 'square', 0.08, 0.05);
   }
 
   playHunterScrape(): void {
-    // Subtle crisp ground-crawler friction tick while tracking
-    this.playTone(155, 95, 0.05, 'triangle', 0.032, 0);
-    this.playTone(320, 210, 0.04, 'sawtooth', 0.018, 0.01);
+    // Subtle crisp ground-crawler stride sound while tracking slowly
+    this.playTone(145, 90, 0.045, 'triangle', 0.028, 0);
+    this.playTone(280, 190, 0.035, 'sawtooth', 0.015, 0.012);
+  }
+
+  playHunterAttack(): void {
+    // Unique one-time jaw-snap & metallic strike sound
+    this.playTone(220, 620, 0.08, 'sawtooth', 0.15, 0);
+    this.playTone(980, 290, 0.16, 'square', 0.12, 0.035);
+    this.playTone(1380, 520, 0.18, 'triangle', 0.11, 0.06);
   }
 
   playFloorBreak(): void {
@@ -239,6 +323,59 @@ class SoundEngine {
     });
   }
 
+  playVictorySequence(style: VictoryAnimationStyle): void {
+    // Cinematic burst + confetti shimmer + tailored fanfare per victory variation
+    if (style === 'surprise_victory') {
+      // Brief surprised "huh?" drop then celebratory launch
+      this.playTone(392, 311, 0.1, 'triangle', 0.11, 0);
+      this.playTone(523.25, 783.99, 0.16, 'triangle', 0.14, 0.13);
+      this.playTone(1046.5, 1318.5, 0.34, 'sine', 0.13, 0.28);
+    } else if (style === 'funny_troll') {
+      const notes = [523.25, 659.25, 622.25, 783.99, 1046.5];
+      notes.forEach((n, i) => {
+        this.playTone(n, n * (i === 2 ? 0.96 : 1.02), 0.14, 'triangle', 0.12, i * 0.08);
+      });
+    } else if (style === 'legendary_victory') {
+      // Royal triumph chord swell + golden shimmer cascade
+      this.playTone(130.81, 130.81, 0.65, 'triangle', 0.15, 0);
+      const fanfare = [523.25, 659.25, 783.99, 1046.5, 1318.5, 1567.98];
+      fanfare.forEach((n, i) => {
+        this.playTone(n, n, i === fanfare.length - 1 ? 0.55 : 0.16, 'triangle', 0.14, 0.04 + i * 0.075);
+      });
+    } else {
+      // Golden Celebration / Cinematic Light / Character Dance
+      this.playTone(196, 392, 0.22, 'sine', 0.11, 0);
+      const chord = [523.25, 659.25, 783.99, 1046.5, 1318.5];
+      chord.forEach((n, i) => {
+        this.playTone(n, n * 1.01, i === chord.length - 1 ? 0.36 : 0.14, 'triangle', 0.13, i * 0.07);
+      });
+    }
+
+    // Confetti pop & particle sparkle chimes
+    this.playConfettiPop();
+  }
+
+  playConfettiPop(): void {
+    this.playTone(280, 920, 0.08, 'sine', 0.11, 0.06);
+    const sparkles = [1174.66, 1396.91, 1567.98, 1760, 2093];
+    sparkles.forEach((hz, idx) => {
+      this.playTone(hz, hz * 1.04, 0.09, 'sine', 0.045, 0.16 + idx * 0.055);
+    });
+  }
+
+  playCharacterReaction(mood: VictoryCharacterReaction): void {
+    if (mood === 'surprised') {
+      this.playTone(440, 860, 0.12, 'sine', 0.085, 0);
+      this.playTone(760, 620, 0.09, 'triangle', 0.06, 0.13);
+    } else if (mood === 'mischievous') {
+      this.playTone(493.88, 587.33, 0.08, 'triangle', 0.075, 0);
+      this.playTone(739.99, 659.25, 0.11, 'sine', 0.07, 0.09);
+    } else {
+      this.playTone(587.33, 880, 0.1, 'triangle', 0.08, 0);
+      this.playTone(880, 1046.5, 0.12, 'sine', 0.07, 0.09);
+    }
+  }
+
   playFakeVictoryGlitch(): void {
     this.playTone(523.25, 659.25, 0.14, 'triangle', 0.12, 0);
     this.playTone(659.25, 210, 0.35, 'sawtooth', 0.16, 0.2);
@@ -248,8 +385,9 @@ class SoundEngine {
   playFinalVictory(): void {
     const fanfare = [523.25, 659.25, 783.99, 1046.5, 987.77, 1046.5, 1318.5];
     fanfare.forEach((n, idx) => {
-      this.playTone(n, n, idx === fanfare.length - 1 ? 0.38 : 0.14, 'triangle', 0.14, idx * 0.1);
+      this.playTone(n, n, idx === fanfare.length - 1 ? 0.44 : 0.15, 'triangle', 0.14, idx * 0.095);
     });
+    this.playConfettiPop();
   }
 
   private scheduleMusicNote(
@@ -303,9 +441,13 @@ class SoundEngine {
     this.startMusic('gameplay');
   }
 
+  playVictoryMusic(): void {
+    this.startMusic('victory');
+  }
+
   startMusic(mode: MusicTrackMode = 'gameplay'): void {
     this.desiredTrack = mode;
-    if (!this.musicEnabled) return;
+    if (!this.musicEnabled || this.musicVolume <= 0.01) return;
 
     const ctx = this.ensureCtx();
     if (!ctx || !this.musicMasterGain) return;
@@ -323,27 +465,25 @@ class SoundEngine {
         Math.max(0.0001, this.musicMasterGain.gain.value),
         now
       );
-      this.musicMasterGain.gain.linearRampToValueAtTime(0.0001, now + 0.3);
+      this.musicMasterGain.gain.linearRampToValueAtTime(0.0001, now + 0.24);
       this.clearMusicLoop();
       this.musicStopTimeout = window.setTimeout(() => {
         this.musicStopTimeout = null;
         if (this.musicEnabled && this.desiredTrack === mode) {
           this.startMusic(mode);
         }
-      }, 310);
+      }, 250);
       return;
     }
 
     if (this.musicInterval !== null && this.activeTrack === mode) {
-      // Ensure master gain is smoothly faded in
       const now = ctx.currentTime;
       this.musicMasterGain.gain.cancelScheduledValues(now);
       this.musicMasterGain.gain.setValueAtTime(
         Math.max(0.0001, this.musicMasterGain.gain.value),
         now
       );
-      const targetGain = this.musicDucking ? 0.36 : 0.85;
-      this.musicMasterGain.gain.linearRampToValueAtTime(targetGain, now + 0.9);
+      this.musicMasterGain.gain.linearRampToValueAtTime(this.getTargetMusicGain(), now + 0.6);
       return;
     }
 
@@ -352,10 +492,41 @@ class SoundEngine {
 
     // Smooth cinematic fade-in on music master bus
     const now = ctx.currentTime;
-    const targetGain = this.musicDucking ? 0.36 : 0.85;
+    const targetGain = this.getTargetMusicGain();
     this.musicMasterGain.gain.cancelScheduledValues(now);
     this.musicMasterGain.gain.setValueAtTime(0.0001, now);
-    this.musicMasterGain.gain.linearRampToValueAtTime(targetGain, now + (mode === 'menu' ? 1.4 : 0.9));
+    this.musicMasterGain.gain.linearRampToValueAtTime(targetGain, now + (mode === 'menu' ? 1.4 : 0.7));
+
+    if (mode === 'victory') {
+      // Original celebratory uplifting synth progression (Cadd9 -> G/B -> Am7 -> Fmaj7)
+      const victoryChords = [
+        [130.81, 261.63, 329.63, 392.0, 587.33],
+        [98.0, 246.94, 293.66, 392.0, 493.88],
+        [110.0, 220.0, 261.63, 329.63, 392.0],
+        [87.31, 174.61, 220.0, 261.63, 329.63],
+      ];
+      const celebArp = [523.25, 659.25, 783.99, 1046.5, 783.99, 659.25, 587.33, 783.99];
+
+      const tickVictory = () => {
+        if (!this.musicEnabled || !this.ctx || this.ctx.state !== 'running') return;
+        const step = this.musicStep;
+        if (step % 8 === 0) {
+          const chord = victoryChords[Math.floor(step / 8) % victoryChords.length];
+          this.scheduleMusicNote(chord[0], 2.5, 'triangle', 0.06, 0.08, 420);
+          this.scheduleMusicNote(chord[1], 2.4, 'sine', 0.032, 0.15, 720);
+          this.scheduleMusicNote(chord[2], 2.3, 'triangle', 0.022, 0.2, 920);
+          this.scheduleMusicNote(chord[3], 2.2, 'sine', 0.02, 0.24, 1100);
+        }
+        const arpHz = celebArp[step % celebArp.length];
+        if (step % 2 === 0) {
+          this.scheduleMusicNote(arpHz, 0.42, 'sine', 0.024, 0.02, 1600);
+        }
+        this.musicStep++;
+      };
+      tickVictory();
+      this.musicInterval = window.setInterval(tickVictory, 310);
+      return;
+    }
 
     if (mode === 'menu') {
       // Dark mysterious indie ambient soundscape (D minor 9 -> Bb maj7 -> G minor 7 -> A7sus4)
@@ -371,7 +542,6 @@ class SoundEngine {
         if (!this.musicEnabled || !this.ctx || this.ctx.state !== 'running') return;
         const step = this.musicStep;
 
-        // Every 8 steps (3.6s), swell a warm low-passed atmospheric synth pad chord + sub drone
         if (step % 8 === 0) {
           const chord = menuChords[Math.floor(step / 8) % menuChords.length];
           this.scheduleMusicNote(chord[0], 3.8, 'triangle', 0.065, 0.75, 220);
@@ -381,13 +551,11 @@ class SoundEngine {
           this.scheduleMusicNote(chord[4], 3.4, 'sine', 0.014, 1.2, 900);
         }
 
-        // Soft atmospheric electronic pulse on beat 0 & 4
         if (step % 4 === 0) {
           const chord = menuChords[Math.floor(step / 8) % menuChords.length];
           this.scheduleMusicNote(chord[0] * 2, 0.42, 'sine', 0.032, 0.03, 380);
         }
 
-        // Crystalline mysterious arpeggio shimmer
         const arpNote = shimmerArp[step % shimmerArp.length];
         if (arpNote > 0) {
           this.scheduleMusicNote(arpNote, 0.72, 'sine', 0.018, 0.03, 1400);
@@ -451,21 +619,19 @@ class SoundEngine {
     if (!this.voiceEnabled || !this.sfxEnabled) return;
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
     try {
+      const voices = window.speechSynthesis.getVoices();
+      // Never use a non-Bengali voice to read Bengali script
+      const bnVoice =
+        voices.find((v) => v.lang.toLowerCase().startsWith('bn-bd')) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith('bn'));
+      if (!bnVoice) return;
       window.speechSynthesis.cancel();
       const cleaned = text.replace(/[\u{1F300}-\u{1FAFF}]/gu, '');
       const utterance = new SpeechSynthesisUtterance(cleaned);
-      const voices = window.speechSynthesis.getVoices();
-      const bnVoice =
-        voices.find((v) => v.lang.toLowerCase().startsWith('bn')) ||
-        voices.find((v) => v.lang.toLowerCase().includes('in'));
-      if (bnVoice) {
-        utterance.voice = bnVoice;
-        utterance.lang = bnVoice.lang;
-      } else {
-        utterance.lang = 'bn-BD';
-      }
-      utterance.rate = 1.06;
-      utterance.pitch = 1.08;
+      utterance.voice = bnVoice;
+      utterance.lang = bnVoice.lang;
+      utterance.rate = 1.04;
+      utterance.pitch = 1.06;
       utterance.volume = 0.72;
       window.speechSynthesis.speak(utterance);
     } catch {
@@ -473,7 +639,47 @@ class SoundEngine {
     }
   }
 
+  speakVictoryTroll(
+    text: string,
+    opts?: { enabled?: boolean; volume?: number; language?: VoiceLanguageMode }
+  ): boolean {
+    const enabled = opts?.enabled ?? this.voiceEnabled;
+    const volume = Math.max(0, Math.min(1, opts?.volume ?? 0.85));
+    const language = opts?.language ?? 'bn';
+    if (!enabled || volume <= 0.01) return false;
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return false;
+
+    try {
+      const voices = window.speechSynthesis.getVoices();
+      const bnVoice =
+        voices.find((v) => v.lang.toLowerCase().startsWith('bn-bd') && !v.name.toLowerCase().includes('female')) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith('bn-bd')) ||
+        voices.find((v) => v.lang.toLowerCase().startsWith('bn'));
+
+      if (language !== 'en' && bnVoice) {
+        window.speechSynthesis.cancel();
+        this.setVoiceDucking(true);
+        const cleaned = text.replace(/[\u{1F300}-\u{1FAFF}]/gu, '');
+        const utt = new SpeechSynthesisUtterance(cleaned);
+        utt.voice = bnVoice;
+        utt.lang = bnVoice.lang;
+        utt.rate = 1.03;
+        utt.pitch = 1.04;
+        utt.volume = volume;
+        utt.onend = () => this.setVoiceDucking(false);
+        utt.onerror = () => this.setVoiceDucking(false);
+        window.speechSynthesis.speak(utt);
+        return true;
+      }
+      return false;
+    } catch {
+      this.setVoiceDucking(false);
+      return false;
+    }
+  }
+
   stopVoice(): void {
+    this.setVoiceDucking(false);
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();

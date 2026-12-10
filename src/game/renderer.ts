@@ -12,7 +12,9 @@ import type {
   TrapBrainState,
   TrollButtonDef,
   UndergroundHunterState,
+  VictoryAnimationStyle,
 } from './types';
+import { VICTORY_STYLE_META } from './victorySystem';
 
 export const VIEWPORT_WIDTH = 960;
 export const VIEWPORT_HEIGHT = 540;
@@ -43,6 +45,10 @@ export interface RenderHazard extends HazardDef {
   vx?: number;
   enableTracking?: boolean;
   hunterState?: UndergroundHunterState;
+  attacked?: boolean;
+  attackTimer?: number;
+  facingDir?: number;
+  runCycle?: number;
   aiState?: TrapBrainState;
 }
 
@@ -67,7 +73,7 @@ export interface Particle {
   color: string;
   life: number;
   maxLife: number;
-  kind?: 'spark' | 'smoke' | 'debris' | 'ember';
+  kind?: 'spark' | 'smoke' | 'debris' | 'ember' | 'confetti' | 'star';
   rot?: number;
   vrot?: number;
 }
@@ -111,6 +117,17 @@ export interface RenderPlayerState {
   trail: Array<{ x: number; y: number }>;
   isSurprised: boolean;
   animState: CharacterAnimState;
+  victoryStyle?: VictoryAnimationStyle;
+  victoryTime?: number;
+}
+
+export interface RenderVictoryFx {
+  active: boolean;
+  style: VictoryAnimationStyle;
+  timer: number;
+  flashAlpha: number;
+  focusX: number;
+  focusY: number;
 }
 
 export interface RenderFrameState {
@@ -128,6 +145,7 @@ export interface RenderFrameState {
   levelTransitionAlpha: number;
   envWindX?: number;
   envEventTint?: string;
+  victoryFx?: RenderVictoryFx;
   player: RenderPlayerState;
   platforms: RenderPlatform[];
   hazards: RenderHazard[];
@@ -142,6 +160,51 @@ export interface RenderFrameState {
   bgMotes: Array<{ x: number; y: number; r: number; a: number }>;
 }
 
+interface CachedThemeGradients {
+  themeId: string;
+  skyGrad: CanvasGradient;
+  abyssGrad: CanvasGradient;
+  vignetteGrad: CanvasGradient;
+}
+
+const themeGradientCache = new WeakMap<CanvasRenderingContext2D, CachedThemeGradients>();
+
+function getThemeGradients(ctx: CanvasRenderingContext2D, theme: WorldTheme): CachedThemeGradients {
+  const existing = themeGradientCache.get(ctx);
+  if (existing && existing.themeId === theme.id) {
+    return existing;
+  }
+
+  const skyGrad = ctx.createLinearGradient(0, 0, 0, VIEWPORT_HEIGHT);
+  skyGrad.addColorStop(0, theme.skyTop);
+  skyGrad.addColorStop(0.55, theme.skyMid);
+  skyGrad.addColorStop(1, theme.skyBottom);
+
+  const abyssGrad = ctx.createLinearGradient(0, VIEWPORT_HEIGHT - 120, 0, VIEWPORT_HEIGHT);
+  abyssGrad.addColorStop(0, 'rgba(0,0,0,0)');
+  abyssGrad.addColorStop(1, theme.abyssGlow);
+
+  const vignetteGrad = ctx.createRadialGradient(
+    VIEWPORT_WIDTH / 2,
+    VIEWPORT_HEIGHT / 2,
+    VIEWPORT_HEIGHT * 0.35,
+    VIEWPORT_WIDTH / 2,
+    VIEWPORT_HEIGHT / 2,
+    VIEWPORT_WIDTH * 0.68
+  );
+  vignetteGrad.addColorStop(0, 'rgba(0,0,0,0)');
+  vignetteGrad.addColorStop(1, 'rgba(3,3,7,0.46)');
+
+  const cached: CachedThemeGradients = {
+    themeId: theme.id,
+    skyGrad,
+    abyssGrad,
+    vignetteGrad,
+  };
+  themeGradientCache.set(ctx, cached);
+  return cached;
+}
+
 function isInView(
   x: number,
   y: number,
@@ -149,8 +212,18 @@ function isInView(
   h: number,
   camX: number,
   camY: number,
-  pad = 160
+  pad = 180
 ): boolean {
+  if (
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(w) ||
+    !Number.isFinite(h) ||
+    !Number.isFinite(camX) ||
+    !Number.isFinite(camY)
+  ) {
+    return false;
+  }
   return (
     x + w >= camX - pad &&
     x <= camX + VIEWPORT_WIDTH + pad &&
@@ -160,59 +233,69 @@ function isInView(
 }
 
 export function renderGameFrame(ctx: CanvasRenderingContext2D, state: RenderFrameState): void {
-  const { theme, graphics, time, camX, camY } = state;
+  const { theme, graphics, time } = state;
+  const camX = Number.isFinite(state.camX) ? state.camX : 0;
+  const camY = Number.isFinite(state.camY) ? state.camY : 0;
+  const cameraZoom =
+    Number.isFinite(state.cameraZoom) && state.cameraZoom > 0.35 && state.cameraZoom < 2.5
+      ? state.cameraZoom
+      : 1;
+  const shakeX = Number.isFinite(state.shakeX) ? state.shakeX : 0;
+  const shakeY = Number.isFinite(state.shakeY) ? state.shakeY : 0;
+  const zoomPadScale = 1 / Math.max(0.5, cameraZoom);
+
   const allowBloom = graphics.bloom && !graphics.performanceMode;
   const highDetail = graphics.backgroundDetail !== 'low' && !graphics.performanceMode;
+  const cachedGrads = getThemeGradients(ctx, theme);
 
   ctx.save();
+  try {
+    // 1. Deep Atmospheric Sky Gradient (cached per theme to eliminate per-frame GC churn)
+    ctx.fillStyle = cachedGrads.skyGrad;
+    ctx.fillRect(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
 
-  // 1. Deep Atmospheric Sky Gradient
-  const skyGrad = ctx.createLinearGradient(0, 0, 0, VIEWPORT_HEIGHT);
-  skyGrad.addColorStop(0, theme.skyTop);
-  skyGrad.addColorStop(0.55, theme.skyMid);
-  skyGrad.addColorStop(1, theme.skyBottom);
-  ctx.fillStyle = skyGrad;
-  ctx.fillRect(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+    // 2. Far Parallax Architecture (15 World Styles)
+    if (graphics.backgroundDetail !== 'low') {
+      drawFarParallax(ctx, state, camX * 0.16, camY * 0.08);
+    }
 
-  // 2. Far Parallax Architecture (15 World Styles)
-  if (graphics.backgroundDetail !== 'low') {
-    drawFarParallax(ctx, state, camX * 0.16, camY * 0.08);
-  }
+    // 3. Volumetric Light Shafts (diagonal god-rays)
+    if (highDetail || graphics.preset === 'medium') {
+      drawVolumetricBeams(ctx, state, camX * 0.22);
+    }
 
-  // 3. Volumetric Light Shafts (diagonal god-rays)
-  if (highDetail || graphics.preset === 'medium') {
-    drawVolumetricBeams(ctx, state, camX * 0.22);
-  }
+    // 4. Mid Parallax Machinery & World Props
+    if (highDetail) {
+      drawMidParallaxMachinery(ctx, state, camX * 0.36, camY * 0.16);
+    }
 
-  // 4. Mid Parallax Machinery & World Props
-  if (highDetail) {
-    drawMidParallaxMachinery(ctx, state, camX * 0.36, camY * 0.16);
-  }
+    // 5. Weather & Ambient Dust / Embers / Snow / Rain / Glitch Bits
+    drawWeatherLayer(ctx, state);
 
-  // 5. Weather & Ambient Dust / Embers / Snow / Rain / Glitch Bits
-  drawWeatherLayer(ctx, state);
+    // 6. World Camera Transform (Scrolling + Zoom + Shake)
+    ctx.save();
+    try {
+      if (Math.abs(cameraZoom - 1) > 0.002) {
+        const safePx = Number.isFinite(state.player.x) ? state.player.x : camX + VIEWPORT_WIDTH * 0.4;
+        const safePy = Number.isFinite(state.player.y) ? state.player.y : camY + VIEWPORT_HEIGHT * 0.5;
+        const focusScreenX = Math.max(
+          180,
+          Math.min(VIEWPORT_WIDTH - 180, safePx + state.player.w / 2 - camX)
+        );
+        const focusScreenY = Math.max(
+          120,
+          Math.min(VIEWPORT_HEIGHT - 120, safePy + state.player.h / 2 - camY)
+        );
+        ctx.translate(focusScreenX + shakeX, focusScreenY + shakeY);
+        ctx.scale(cameraZoom, cameraZoom);
+        ctx.translate(-focusScreenX - camX, -focusScreenY - camY);
+      } else {
+        ctx.translate(-camX + shakeX, -camY + shakeY);
+      }
 
-  // 6. World Camera Transform (Scrolling + Zoom + Shake)
-  ctx.save();
-  if (state.cameraZoom !== 1) {
-    const focusScreenX = Math.max(
-      180,
-      Math.min(VIEWPORT_WIDTH - 180, state.player.x + state.player.w / 2 - camX)
-    );
-    const focusScreenY = Math.max(
-      120,
-      Math.min(VIEWPORT_HEIGHT - 120, state.player.y + state.player.h / 2 - camY)
-    );
-    ctx.translate(focusScreenX + state.shakeX, focusScreenY + state.shakeY);
-    ctx.scale(state.cameraZoom, state.cameraZoom);
-    ctx.translate(-focusScreenX - camX, -focusScreenY - camY);
-  } else {
-    ctx.translate(-camX + state.shakeX, -camY + state.shakeY);
-  }
-
-  // 7. Gravity Zones (culled)
-  for (const gz of state.gravityZones) {
-    if (!isInView(gz.x, gz.y, gz.w, gz.h, camX, camY, 80)) continue;
+      // 7. Gravity Zones (culled)
+      for (const gz of state.gravityZones) {
+        if (!isInView(gz.x, gz.y, gz.w, gz.h, camX, camY, 120 * zoomPadScale)) continue;
     const grad = ctx.createLinearGradient(gz.x, gz.y, gz.x, gz.y + gz.h);
     grad.addColorStop(0, 'rgba(34, 255, 136, 0.14)');
     grad.addColorStop(0.5, 'rgba(34, 255, 136, 0.04)');
@@ -300,52 +383,52 @@ export function renderGameFrame(ctx: CanvasRenderingContext2D, state: RenderFram
     }
   }
 
-  // 9. Soft Platform Cast Shadows (2.5D depth, culled)
-  if (graphics.shadowQuality !== 'off') {
-    for (const plat of state.platforms) {
-      if (plat.broken || plat.isPhasedOut) continue;
-      if (plat.kind === 'invisible_block' && !plat.revealed) continue;
-      if (plat.kind === 'invisible_safe' && !plat.revealed) continue;
-      if (!isInView(plat.x, plat.y, plat.w, plat.h, camX, camY, 80)) continue;
-      const shadowDepth = graphics.shadowQuality === 'full' ? 28 : 16;
-      const sGrad = ctx.createLinearGradient(0, plat.y + plat.h, 0, plat.y + plat.h + shadowDepth);
-      sGrad.addColorStop(0, 'rgba(0, 0, 0, 0.52)');
-      sGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = sGrad;
-      ctx.fillRect(plat.x + 6, plat.y + plat.h, plat.w - 4, shadowDepth);
-    }
-  }
+      // 9. Soft Platform Cast Shadows (2.5D depth, culled)
+      if (graphics.shadowQuality !== 'off') {
+        for (const plat of state.platforms) {
+          if (plat.broken || plat.isPhasedOut) continue;
+          if (plat.kind === 'invisible_block' && !plat.revealed) continue;
+          if (plat.kind === 'invisible_safe' && !plat.revealed) continue;
+          if (!isInView(plat.x, plat.y, plat.w, plat.h, camX, camY, 160 * zoomPadScale)) continue;
+          const shadowDepth = graphics.shadowQuality === 'full' ? 28 : 16;
+          const sGrad = ctx.createLinearGradient(0, plat.y + plat.h, 0, plat.y + plat.h + shadowDepth);
+          sGrad.addColorStop(0, 'rgba(0, 0, 0, 0.52)');
+          sGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.fillStyle = sGrad;
+          ctx.fillRect(plat.x + 6, plat.y + plat.h, plat.w - 4, shadowDepth);
+        }
+      }
 
-  // 10. 2.5D Platforms with Bevels, Cracks, Phasing & Teleport FX (culled)
-  for (const plat of state.platforms) {
-    if (plat.broken) continue;
-    if (!isInView(plat.x, plat.y, plat.w, plat.h, camX, camY, 100)) continue;
-    draw25DPlatform(ctx, plat, theme, time);
-  }
+      // 10. 2.5D Platforms with Bevels, Cracks, Phasing & Teleport FX (generous zoom-aware cull pad)
+      for (const plat of state.platforms) {
+        if (plat.broken) continue;
+        if (!isInView(plat.x, plat.y, plat.w, plat.h, camX, camY, 200 * zoomPadScale)) continue;
+        draw25DPlatform(ctx, plat, theme, time);
+      }
 
-  // 11. Checkpoints (culled)
-  for (const cp of state.checkpoints) {
-    if (!isInView(cp.x - 20, cp.y - 60, 40, 60, camX, camY, 80)) continue;
-    drawCheckpoint(ctx, cp, time, allowBloom);
-  }
+      // 11. Checkpoints (culled)
+      for (const cp of state.checkpoints) {
+        if (!isInView(cp.x - 20, cp.y - 60, 40, 60, camX, camY, 120 * zoomPadScale)) continue;
+        drawCheckpoint(ctx, cp, time, allowBloom);
+      }
 
-  // 12. Troll Buttons & Switches (culled)
-  for (const btn of state.buttons) {
-    if (!isInView(btn.x, btn.y, btn.w, btn.h, camX, camY, 80)) continue;
-    drawButton(ctx, btn, allowBloom);
-  }
+      // 12. Troll Buttons & Switches (culled)
+      for (const btn of state.buttons) {
+        if (!isInView(btn.x, btn.y, btn.w, btn.h, camX, camY, 120 * zoomPadScale)) continue;
+        drawButton(ctx, btn, allowBloom);
+      }
 
-  // 13. 2.5D Portal Exit Doors (culled)
-  for (const door of state.doors) {
-    if (!isInView(door.x, door.y, door.w, door.h, camX, camY, 100)) continue;
-    drawPortalDoor(ctx, door, state.player, time, allowBloom);
-  }
+      // 13. 2.5D Portal Exit Doors (culled)
+      for (const door of state.doors) {
+        if (!isInView(door.x, door.y, door.w, door.h, camX, camY, 160 * zoomPadScale)) continue;
+        drawPortalDoor(ctx, door, state.player, time, allowBloom);
+      }
 
-  // 14. 2.5D Faceted Spikes & Boss Sweeper (culled)
-  for (const h of state.hazards) {
-    if (!isInView(h.x, h.y, h.w, h.h, camX, camY, 90)) continue;
-    drawHazard(ctx, h, time, allowBloom);
-  }
+      // 14. 2.5D Faceted Spikes & Boss Sweeper (culled)
+      for (const h of state.hazards) {
+        if (!isInView(h.x, h.y, h.w, h.h, camX, camY, 160 * zoomPadScale)) continue;
+        drawHazard(ctx, h, time, allowBloom);
+      }
 
   // 15. Idle Anvil Trap
   if (state.idleAnvil?.active) {
@@ -366,6 +449,44 @@ export function renderGameFrame(ctx: CanvasRenderingContext2D, state: RenderFram
     }
   }
 
+  // 17.5 Dynamic Victory Aura & Light Rays behind celebrating mascot
+  if (state.victoryFx?.active) {
+    const vMeta = VICTORY_STYLE_META[state.victoryFx.style];
+    const vt = state.victoryFx.timer;
+    const fx = state.victoryFx.focusX;
+    const fy = state.victoryFx.focusY;
+    ctx.save();
+    if (allowBloom) ctx.globalCompositeOperation = 'lighter';
+    const burstR = 95 + Math.sin(vt * 6) * 14;
+    const aura = ctx.createRadialGradient(fx, fy, 4, fx, fy, burstR);
+    aura.addColorStop(0, vMeta.glowRgba);
+    aura.addColorStop(0.55, vMeta.beamColor);
+    aura.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(fx, fy, burstR, 0, Math.PI * 2);
+    ctx.fill();
+
+    if (graphics.preset !== 'low' && !graphics.performanceMode) {
+      const rayCount = state.victoryFx.style === 'legendary_victory' ? 8 : 6;
+      ctx.translate(fx, fy);
+      ctx.rotate(vt * 0.7);
+      ctx.fillStyle = vMeta.beamColor;
+      for (let r = 0; r < rayCount; r++) {
+        ctx.save();
+        ctx.rotate((r * Math.PI * 2) / rayCount);
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(-10, -burstR * 1.15);
+        ctx.lineTo(10, -burstR * 1.15);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+  }
+
   // 17. Articulated 2.5D Ninja-Rogue Player Character
   drawPlayerCharacter(ctx, state.player, time, allowBloom);
 
@@ -375,7 +496,18 @@ export function renderGameFrame(ctx: CanvasRenderingContext2D, state: RenderFram
     const alpha = Math.max(0, p.life / p.maxLife);
     ctx.save();
     ctx.globalAlpha = alpha;
-    if (p.kind === 'debris') {
+    if (p.kind === 'confetti') {
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot ?? 0);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(-p.size * 0.65, -p.size * 0.32, p.size * 1.3, p.size * 0.64);
+    } else if (p.kind === 'star') {
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot ?? 0);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(-p.size * 0.6, -1, p.size * 1.2, 2);
+      ctx.fillRect(-1, -p.size * 0.6, 2, p.size * 1.2);
+    } else if (p.kind === 'debris') {
       ctx.translate(p.x, p.y);
       ctx.rotate(p.rot ?? 0);
       ctx.fillStyle = p.color;
@@ -425,74 +557,85 @@ export function renderGameFrame(ctx: CanvasRenderingContext2D, state: RenderFram
     ctx.restore();
   }
 
-  ctx.restore(); // end world camera transform
-
-  // 21. Active Wind Streaks / Environmental Shift Overlay
-  if (state.envWindX && Math.abs(state.envWindX) > 10 && graphics.motionEffects) {
-    ctx.save();
-    ctx.strokeStyle = 'rgba(226, 232, 240, 0.22)';
-    ctx.lineWidth = 1.5;
-    const dir = Math.sign(state.envWindX);
-    for (let i = 0; i < 12; i++) {
-      const sy = ((i * 47 + time * 30) % VIEWPORT_HEIGHT);
-      const sx = (((time * 520 * dir + i * 193) % VIEWPORT_WIDTH) + VIEWPORT_WIDTH) % VIEWPORT_WIDTH;
-      ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.lineTo(sx + dir * 48, sy);
-      ctx.stroke();
+    } finally {
+      ctx.restore(); // end world camera transform safely
     }
+
+    // 21. Active Wind Streaks / Environmental Shift Overlay
+    if (state.envWindX && Math.abs(state.envWindX) > 10 && graphics.motionEffects) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.22)';
+      ctx.lineWidth = 1.5;
+      const dir = Math.sign(state.envWindX);
+      for (let i = 0; i < 12; i++) {
+        const sy = (i * 47 + time * 30) % VIEWPORT_HEIGHT;
+        const sx = (((time * 520 * dir + i * 193) % VIEWPORT_WIDTH) + VIEWPORT_WIDTH) % VIEWPORT_WIDTH;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(sx + dir * 48, sy);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    if (state.envEventTint) {
+      ctx.fillStyle = state.envEventTint;
+      ctx.fillRect(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+    }
+
+    // 22. Screen-Space Atmospheric Fog, Abyss Glow & Vignette (cached per theme)
+    ctx.fillStyle = cachedGrads.abyssGrad;
+    ctx.fillRect(0, VIEWPORT_HEIGHT - 120, VIEWPORT_WIDTH, 120);
+
+    if (graphics.preset !== 'low') {
+      ctx.fillStyle = cachedGrads.vignetteGrad;
+      ctx.fillRect(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+    }
+
+    // 23. Chromatic Aberration / Glitch Bars
+    if (state.chromaticTimer > 0 && graphics.motionEffects) {
+      const intensity = Math.min(1, state.chromaticTimer * 3);
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillStyle = `rgba(255, 46, 76, ${0.14 * intensity})`;
+      ctx.fillRect(-6, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+      ctx.fillStyle = `rgba(34, 211, 238, ${0.12 * intensity})`;
+      ctx.fillRect(6, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+      const tearY = (Math.sin(time * 90) * 0.5 + 0.5) * VIEWPORT_HEIGHT;
+      ctx.fillStyle = `rgba(255,255,255,${0.18 * intensity})`;
+      ctx.fillRect(0, tearY, VIEWPORT_WIDTH, 3);
+      ctx.restore();
+    }
+
+    // 23.5 Subtle Victory Screen Flash & Dynamic Lighting Tint
+    if (state.victoryFx?.active && state.victoryFx.flashAlpha > 0.01) {
+      const vMeta = VICTORY_STYLE_META[state.victoryFx.style];
+      ctx.save();
+      ctx.globalAlpha = Math.min(0.42, state.victoryFx.flashAlpha);
+      const screenGlow = ctx.createRadialGradient(
+        VIEWPORT_WIDTH / 2,
+        VIEWPORT_HEIGHT / 2,
+        20,
+        VIEWPORT_WIDTH / 2,
+        VIEWPORT_HEIGHT / 2,
+        VIEWPORT_WIDTH * 0.65
+      );
+      screenGlow.addColorStop(0, '#fffbeb');
+      screenGlow.addColorStop(0.5, vMeta.primaryGold);
+      screenGlow.addColorStop(1, vMeta.crimsonAccent);
+      ctx.fillStyle = screenGlow;
+      ctx.fillRect(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+      ctx.restore();
+    }
+
+    // 24. Level Transition Fade Veil
+    if (state.levelTransitionAlpha > 0.01) {
+      ctx.fillStyle = `rgba(6, 6, 10, ${Math.min(0.95, state.levelTransitionAlpha)})`;
+      ctx.fillRect(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
+    }
+  } finally {
     ctx.restore();
   }
-
-  if (state.envEventTint) {
-    ctx.fillStyle = state.envEventTint;
-    ctx.fillRect(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
-  }
-
-  // 22. Screen-Space Atmospheric Fog, Abyss Glow & Vignette
-  const abyssGrad = ctx.createLinearGradient(0, VIEWPORT_HEIGHT - 120, 0, VIEWPORT_HEIGHT);
-  abyssGrad.addColorStop(0, 'rgba(0,0,0,0)');
-  abyssGrad.addColorStop(1, theme.abyssGlow);
-  ctx.fillStyle = abyssGrad;
-  ctx.fillRect(0, VIEWPORT_HEIGHT - 120, VIEWPORT_WIDTH, 120);
-
-  if (graphics.preset !== 'low') {
-    const vig = ctx.createRadialGradient(
-      VIEWPORT_WIDTH / 2,
-      VIEWPORT_HEIGHT / 2,
-      VIEWPORT_HEIGHT * 0.35,
-      VIEWPORT_WIDTH / 2,
-      VIEWPORT_HEIGHT / 2,
-      VIEWPORT_WIDTH * 0.68
-    );
-    vig.addColorStop(0, 'rgba(0,0,0,0)');
-    vig.addColorStop(1, 'rgba(3,3,7,0.46)');
-    ctx.fillStyle = vig;
-    ctx.fillRect(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
-  }
-
-  // 23. Chromatic Aberration / Glitch Bars
-  if (state.chromaticTimer > 0 && graphics.motionEffects) {
-    const intensity = Math.min(1, state.chromaticTimer * 3);
-    ctx.save();
-    ctx.globalCompositeOperation = 'lighter';
-    ctx.fillStyle = `rgba(255, 46, 76, ${0.14 * intensity})`;
-    ctx.fillRect(-6, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
-    ctx.fillStyle = `rgba(34, 211, 238, ${0.12 * intensity})`;
-    ctx.fillRect(6, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
-    const tearY = (Math.sin(time * 90) * 0.5 + 0.5) * VIEWPORT_HEIGHT;
-    ctx.fillStyle = `rgba(255,255,255,${0.18 * intensity})`;
-    ctx.fillRect(0, tearY, VIEWPORT_WIDTH, 3);
-    ctx.restore();
-  }
-
-  // 24. Level Transition Fade Veil
-  if (state.levelTransitionAlpha > 0.01) {
-    ctx.fillStyle = `rgba(6, 6, 10, ${state.levelTransitionAlpha})`;
-    ctx.fillRect(0, 0, VIEWPORT_WIDTH, VIEWPORT_HEIGHT);
-  }
-
-  ctx.restore();
 }
 
 function drawWeatherLayer(ctx: CanvasRenderingContext2D, state: RenderFrameState): void {
@@ -762,6 +905,16 @@ function draw25DPlatform(
   theme: WorldTheme,
   time: number
 ): void {
+  if (
+    !Number.isFinite(plat.x) ||
+    !Number.isFinite(plat.y) ||
+    !Number.isFinite(plat.w) ||
+    !Number.isFinite(plat.h) ||
+    plat.w <= 0 ||
+    plat.h <= 0
+  ) {
+    return;
+  }
   if (plat.kind === 'invisible_block' && !plat.revealed) return;
 
   if (plat.kind === 'invisible_safe' && !plat.revealed) {
@@ -976,6 +1129,7 @@ function drawCheckpoint(
   time: number,
   allowBloom: boolean
 ): void {
+  if (!Number.isFinite(cp.x) || !Number.isFinite(cp.y)) return;
   const glowColor = cp.triggered ? (cp.isTroll ? '#ff2e4c' : '#22ff88') : '#22ff88';
   ctx.save();
 
@@ -1008,13 +1162,23 @@ function drawCheckpoint(
 }
 
 function drawButton(ctx: CanvasRenderingContext2D, btn: RenderButton, allowBloom: boolean): void {
+  if (
+    !Number.isFinite(btn.x) ||
+    !Number.isFinite(btn.y) ||
+    !Number.isFinite(btn.w) ||
+    !Number.isFinite(btn.h) ||
+    btn.w <= 0 ||
+    btn.h <= 0
+  ) {
+    return;
+  }
   const color = btn.action === 'open_door' ? '#22ff88' : '#ff2e4c';
   ctx.save();
 
   ctx.fillStyle = '#252536';
   ctx.fillRect(btn.x - 4, btn.y + btn.h - 5, btn.w + 8, 5);
 
-  const pressH = btn.pressed ? 5 : btn.h - 4;
+  const pressH = btn.pressed ? 5 : Math.max(2, btn.h - 4);
   const py = btn.y + (btn.h - 4 - pressH);
 
   if (allowBloom && !btn.pressed) {
@@ -1029,7 +1193,7 @@ function drawButton(ctx: CanvasRenderingContext2D, btn: RenderButton, allowBloom
   ctx.fillStyle = btn.pressed ? '#474759' : color;
   ctx.fillRect(btn.x, py, btn.w, pressH);
   ctx.fillStyle = 'rgba(255,255,255,0.35)';
-  ctx.fillRect(btn.x + 2, py + 1, btn.w - 4, 2);
+  ctx.fillRect(btn.x + 2, py + 1, Math.max(0, btn.w - 4), 2);
 
   ctx.fillStyle = 'rgba(255,255,255,0.88)';
   ctx.font = '600 11px "Hind Siliguri", sans-serif';
@@ -1046,6 +1210,16 @@ function drawPortalDoor(
   time: number,
   allowBloom: boolean
 ): void {
+  if (
+    !Number.isFinite(door.x) ||
+    !Number.isFinite(door.y) ||
+    !Number.isFinite(door.w) ||
+    !Number.isFinite(door.h) ||
+    door.w <= 0 ||
+    door.h <= 0
+  ) {
+    return;
+  }
   const dist = Math.hypot(
     player.x + player.w / 2 - (door.x + door.w / 2),
     player.y + player.h / 2 - (door.y + door.h / 2)
@@ -1079,7 +1253,7 @@ function drawPortalDoor(
   innerGrad.addColorStop(0, '#071712');
   innerGrad.addColorStop(1, door.isOpen ? '#11382a' : '#2e200d');
   ctx.fillStyle = innerGrad;
-  ctx.fillRect(door.x + 2, door.y + 2, door.w - 4, door.h - 2);
+  ctx.fillRect(door.x + 2, door.y + 2, Math.max(1, door.w - 4), Math.max(1, door.h - 2));
 
   ctx.save();
   ctx.translate(cx, cy);
@@ -1115,13 +1289,43 @@ function drawHazard(
 ): void {
   if (h.kind === 'pop_spike' && !h.popped) return;
   if (h.stealth && !h.activated) return;
+  if (
+    !Number.isFinite(h.x) ||
+    !Number.isFinite(h.y) ||
+    !Number.isFinite(h.w) ||
+    !Number.isFinite(h.h) ||
+    h.w <= 0 ||
+    h.h <= 0
+  ) {
+    return;
+  }
 
-  const isGroundHunter = h.kind === 'pop_spike' && h.dir === 'up' && h.enableTracking && h.hunterType;
-  const hunterCfg = isGroundHunter && h.hunterType ? HUNTER_CONFIGS[h.hunterType] : null;
-  const scaleH = h.kind === 'pop_spike' ? Math.min(1.12, h.popProgress) : 1;
-  const drawH = h.h * scaleH;
-  const drawY = h.dir === 'up' ? h.y + h.h - drawH : h.y;
-  const alpha = h.kind === 'fake_spike' ? 0.72 + Math.sin(time * 18) * 0.22 : 1;
+  const isUpwardPop = h.kind === 'pop_spike' && h.dir === 'up';
+  const isGroundHunter = isUpwardPop && Boolean(h.enableTracking && h.hunterType);
+  const isExhausted = isUpwardPop && h.hunterState === 'exhausted';
+  const isCooldown = isUpwardPop && h.hunterState === 'cooldown';
+  const isAttacking = isUpwardPop && h.hunterState === 'attacking';
+  const hunterCfg = isUpwardPop && h.hunterType ? HUNTER_CONFIGS[h.hunterType] : null;
+
+  let scaleH = h.kind === 'pop_spike' ? Math.min(1.06, h.popProgress) : 1;
+  if (isAttacking) {
+    const atkNorm = Math.min(1, Math.max(0, (h.attackTimer ?? 0) / 0.45));
+    scaleH = 1 + Math.sin(atkNorm * Math.PI) * 0.24;
+  } else if (isCooldown) {
+    scaleH = 0.92;
+  } else if (isExhausted) {
+    scaleH = 0.52;
+  }
+
+  const vx = h.vx ?? 0;
+  const isMoving = isGroundHunter && !isExhausted && Math.abs(vx) > 8;
+  const runCycle = h.runCycle ?? 0;
+  const strideBob = isMoving ? Math.abs(Math.sin(runCycle * 2)) * 1.3 : 0;
+  const facingDir = h.facingDir ?? (vx < -1 ? -1 : 1);
+
+  const drawH = Math.max(1, h.h * scaleH);
+  const drawY = h.dir === 'up' ? h.y + h.h - drawH - strideBob : h.y;
+  const alpha = h.kind === 'fake_spike' ? 0.72 + Math.sin(time * 18) * 0.22 : isExhausted ? 0.78 : 1;
 
   ctx.save();
   ctx.globalAlpha = alpha;
@@ -1135,16 +1339,16 @@ function drawHazard(
   ) {
     const trackY = h.y + h.h;
     ctx.save();
-    ctx.strokeStyle = 'rgba(24, 24, 27, 0.78)';
+    ctx.strokeStyle = 'rgba(24, 24, 27, 0.72)';
     ctx.lineWidth = 3;
     ctx.beginPath();
     ctx.moveTo(h.minX + 4, trackY);
     ctx.lineTo(h.maxX - 4, trackY);
     ctx.stroke();
 
-    if (hunterCfg) {
+    if (hunterCfg && !isExhausted) {
       ctx.strokeStyle = hunterCfg.accentColor;
-      ctx.globalAlpha = h.hunterState === 'hunting' ? 0.28 : 0.14;
+      ctx.globalAlpha = h.hunterState === 'hunting' || isAttacking ? 0.28 : 0.14;
       ctx.lineWidth = 1;
       ctx.setLineDash([4, 6]);
       ctx.beginPath();
@@ -1156,8 +1360,8 @@ function drawHazard(
     ctx.restore();
   }
 
-  // Dramatic ground crack & displaced soil deformation during underground emergence
-  if (h.kind === 'pop_spike' && h.dir === 'up' && h.popProgress < 1) {
+  // Dramatic ground crack & displaced soil deformation during slow underground emergence
+  if (isUpwardPop && h.popProgress < 1) {
     const groundY = h.y + h.h;
     const crackSpread = (1 - h.popProgress * 0.35) * 14;
     const cx = h.x + h.w / 2;
@@ -1179,19 +1383,22 @@ function drawHazard(
 
     // Displaced soil clods rising at the edge
     ctx.fillStyle = '#57534e';
-    ctx.globalAlpha = (1 - h.popProgress * 0.5) * 0.9;
-    const lift = Math.sin(h.popProgress * Math.PI) * 8;
+    ctx.globalAlpha = (1 - h.popProgress * 0.45) * 0.9;
+    const lift = Math.sin(h.popProgress * Math.PI) * 9;
     ctx.fillRect(h.x - 4, groundY - 3 - lift, 5, 4);
     ctx.fillRect(h.x + h.w - 1, groundY - 4 - lift * 0.8, 5, 4);
     ctx.restore();
   }
 
-  if (allowBloom || h.revealFlash > 0) {
+  if (!isExhausted && (allowBloom || h.revealFlash > 0 || isAttacking)) {
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    const flashBoost = h.revealFlash > 0 ? Math.min(0.55, h.revealFlash * 1.4) : 0;
+    const flashBoost =
+      (h.revealFlash > 0 ? Math.min(0.55, h.revealFlash * 1.4) : 0) + (isAttacking ? 0.25 : 0);
     let glowRgba = `rgba(255, 46, 76, ${0.18 + flashBoost})`;
-    if (hunterCfg && h.hunterState === 'hunting') {
+    if (isAttacking) {
+      glowRgba = `rgba(251, 146, 60, ${0.32 + flashBoost})`;
+    } else if (hunterCfg && h.hunterState === 'hunting') {
       glowRgba =
         h.hunterType === 'adaptive_hunter'
           ? `rgba(34, 255, 136, ${0.22 + flashBoost})`
@@ -1212,40 +1419,73 @@ function drawHazard(
     ctx.restore();
   }
 
-  drawFacetedSpikes(ctx, h.x, drawY, h.w, drawH, h.dir, h.kind === 'boss_sweeper');
+  // Smooth directional tip skew for turning & running animation
+  const tipSkew = isGroundHunter && !isExhausted ? facingDir * 2.2 : 0;
+  drawFacetedSpikes(
+    ctx,
+    h.x,
+    drawY,
+    h.w,
+    drawH,
+    h.dir,
+    h.kind === 'boss_sweeper',
+    isExhausted,
+    tipSkew
+  );
 
-  // Ground-crawler armored chassis & tracking sensor strip for active underground hunters
-  if (isGroundHunter && hunterCfg && h.popProgress >= 0.45) {
+  // Articulated slow-running crawler legs + turning visor chassis for upward ground traps
+  if (isUpwardPop && hunterCfg && h.popProgress >= 0.45) {
+    const groundY = h.y + h.h;
     const baseY = drawY + drawH - 5;
     ctx.save();
-    ctx.fillStyle = '#18181b';
+
+    // Grounded crawler legs connected physically to the floor
+    if (isGroundHunter) {
+      const strideA = isMoving ? Math.sin(runCycle * 2) * 3.2 : 0;
+      const strideB = isMoving ? Math.cos(runCycle * 2) * 3.2 : 0;
+      const liftA = isMoving ? Math.max(0, -Math.cos(runCycle * 2)) * 2.2 : 0;
+      const liftB = isMoving ? Math.max(0, Math.cos(runCycle * 2)) * 2.2 : 0;
+      ctx.strokeStyle = isExhausted ? '#3f3f46' : '#52525b';
+      ctx.lineWidth = 2;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      // Left leg
+      ctx.moveTo(h.x + 5, baseY + 4);
+      ctx.lineTo(h.x + 4 + strideA, groundY - liftA);
+      // Center-right leg
+      ctx.moveTo(h.x + h.w - 5, baseY + 4);
+      ctx.lineTo(h.x + h.w - 4 + strideB, groundY - liftB);
+      ctx.stroke();
+    }
+
+    // Armored crawler chassis
+    ctx.fillStyle = isExhausted ? '#1f1f23' : '#18181b';
     ctx.fillRect(h.x - 1, baseY, h.w + 2, 5);
-    ctx.strokeStyle = '#3f3f46';
+    ctx.strokeStyle = isExhausted ? '#27272a' : isAttacking ? '#fb923c' : '#3f3f46';
     ctx.lineWidth = 0.9;
     ctx.strokeRect(h.x - 1, baseY, h.w + 2, 5);
 
-    const vx = h.vx ?? 0;
-    const isMoving = Math.abs(vx) > 15;
-    const visorW = Math.max(8, h.w * 0.36);
-    const dirShift = isMoving ? Math.sign(vx) * (h.w * 0.22) : 0;
+    // Smoothly sweeping left/right turning visor (dims permanently when exhausted)
+    const visorW = Math.max(8, h.w * 0.34);
+    const dirShift = facingDir * (h.w * 0.22);
     const visorX = h.x + h.w / 2 - visorW / 2 + dirShift;
 
-    ctx.fillStyle = hunterCfg.accentColor;
-    ctx.globalAlpha = isMoving ? 0.95 : 0.65;
+    ctx.fillStyle = isExhausted ? '#27272a' : isAttacking ? '#ffffff' : hunterCfg.accentColor;
+    ctx.globalAlpha = isExhausted ? 0.65 : isMoving || isAttacking ? 0.95 : 0.72;
     ctx.fillRect(visorX, baseY + 1.5, visorW, 2);
 
-    // Subtle directional ground scrape spark at leading edge while tracking
-    if (isMoving && Math.sin(time * 36 + h.x) > 0) {
-      const leadX = vx > 0 ? h.x + h.w + 2 : h.x - 3;
+    // Subtle ground scrape spark at leading edge while running slowly
+    if (isMoving && Math.sin(time * 28 + h.x) > 0.15) {
+      const leadX = vx > 0 ? h.x + h.w + 1 : h.x - 3;
       ctx.fillStyle = hunterCfg.accentColor;
-      ctx.globalAlpha = 0.7;
-      ctx.fillRect(leadX, baseY + 3, 2, 2);
+      ctx.globalAlpha = 0.6;
+      ctx.fillRect(leadX, groundY - 2, 2, 2);
     }
     ctx.restore();
   }
 
   // Subtle post-activation / visible AI personality node badge
-  if (h.aiPersonality && h.kind !== 'fake_spike' && !isGroundHunter) {
+  if (h.aiPersonality && h.kind !== 'fake_spike' && !isUpwardPop) {
     const cx = h.x + h.w / 2;
     const cy = h.dir === 'up' ? drawY + drawH - 3 : drawY + 3;
     const activeGlow = h.aiState === 'executing' || h.aiState === 'coordinating' || h.aiState === 'predicting';
@@ -1273,25 +1513,28 @@ function drawFacetedSpikes(
   w: number,
   h: number,
   dir: SpikeDirection,
-  isBoss: boolean
+  isBoss: boolean,
+  isExhausted = false,
+  tipSkew = 0
 ): void {
   const spikeWidth = 12;
   const count = Math.max(1, Math.floor(w / spikeWidth));
   const sw = w / count;
 
-  const darkSide = isBoss ? '#6b21a8' : '#9f1239';
-  const brightSide = isBoss ? '#c084fc' : '#ff2e4c';
+  const darkSide = isExhausted ? '#27272a' : isBoss ? '#6b21a8' : '#9f1239';
+  const brightSide = isExhausted ? '#52525b' : isBoss ? '#c084fc' : '#ff2e4c';
 
   for (let i = 0; i < count; i++) {
     const sx = x + i * sw;
-    const midX = sx + sw / 2;
+    const midX = sx + sw / 2 + (dir === 'up' ? tipSkew : 0);
+    const baseMidX = sx + sw / 2;
 
     if (dir === 'up') {
       ctx.fillStyle = brightSide;
       ctx.beginPath();
       ctx.moveTo(sx, y + h);
       ctx.lineTo(midX, y);
-      ctx.lineTo(midX, y + h);
+      ctx.lineTo(baseMidX, y + h);
       ctx.closePath();
       ctx.fill();
 
@@ -1299,28 +1542,28 @@ function drawFacetedSpikes(
       ctx.beginPath();
       ctx.moveTo(midX, y);
       ctx.lineTo(sx + sw, y + h);
-      ctx.lineTo(midX, y + h);
+      ctx.lineTo(baseMidX, y + h);
       ctx.closePath();
       ctx.fill();
     } else {
       ctx.fillStyle = brightSide;
       ctx.beginPath();
       ctx.moveTo(sx, y);
-      ctx.lineTo(midX, y + h);
-      ctx.lineTo(midX, y);
+      ctx.lineTo(baseMidX, y + h);
+      ctx.lineTo(baseMidX, y);
       ctx.closePath();
       ctx.fill();
 
       ctx.fillStyle = darkSide;
       ctx.beginPath();
-      ctx.moveTo(midX, y + h);
+      ctx.moveTo(baseMidX, y + h);
       ctx.lineTo(sx + sw, y);
-      ctx.lineTo(midX, y);
+      ctx.lineTo(baseMidX, y);
       ctx.closePath();
       ctx.fill();
     }
 
-    ctx.strokeStyle = isBoss ? '#f3e8ff' : '#ffa3b1';
+    ctx.strokeStyle = isExhausted ? '#71717a' : isBoss ? '#f3e8ff' : '#ffa3b1';
     ctx.lineWidth = 0.85;
     ctx.beginPath();
     if (dir === 'up') {
@@ -1329,7 +1572,7 @@ function drawFacetedSpikes(
       ctx.lineTo(sx + sw, y + h);
     } else {
       ctx.moveTo(sx, y);
-      ctx.lineTo(midX, y + h);
+      ctx.lineTo(baseMidX, y + h);
       ctx.lineTo(sx + sw, y);
     }
     ctx.stroke();
@@ -1384,5 +1627,7 @@ function drawPlayerCharacter(
     scarfPoints: player.scarfPoints,
     deathTimer: player.deathAnimTimer,
     isSurprised: player.isSurprised,
+    victoryStyle: player.victoryStyle,
+    victoryTime: player.victoryTime,
   });
 }

@@ -9,7 +9,6 @@ import {
   DeathTrollOverlay,
   FakeVictoryOverlay,
   FinalVictoryModal,
-  LevelClearOverlay,
 } from './components/OutcomeModals';
 import { PauseModal } from './components/PauseModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
@@ -17,14 +16,16 @@ import { RecordsModal } from './components/RecordsModal';
 import { SettingsModal } from './components/SettingsModal';
 import { TitleScreen } from './components/TitleScreen';
 import { TouchControls } from './components/TouchControls';
+import { VictoryOverlay } from './components/VictoryOverlay';
 import { soundEngine } from './game/audio';
 import { devilBrain } from './game/devilBrain';
 import { devilEvolution } from './game/devilEvolution';
-import { GameEngine } from './game/engine';
+import { GameEngine, type VictoryEnginePayload } from './game/engine';
 import { homeVoiceEngine } from './game/homeVoiceEngine';
 import { getLevel } from './game/levels';
 import { VIEWPORT_HEIGHT, VIEWPORT_WIDTH } from './game/renderer';
 import { detectRecommendedGraphics, getDifficultyTier, WORLD_THEMES } from './game/themes';
+import { victoryTrollAI } from './game/victoryTrollBrain';
 import type {
   AIDebugSnapshot,
   DeathEventPayload,
@@ -32,6 +33,7 @@ import type {
   GameSettings,
   HudSnapshot,
   PlayerProgress,
+  VictoryClearPayload,
 } from './game/types';
 
 const STORAGE_NAME_KEY = 'matha_gorom_player_name';
@@ -42,6 +44,7 @@ const DEFAULT_PROGRESS: PlayerProgress = {
   unlockedLevel: 1,
   completedLevels: [],
   bestDeathsPerLevel: {},
+  bestTimePerLevel: {},
   totalDeaths: 0,
   totalTrollsTriggered: 0,
   bestRunDeaths: null,
@@ -52,7 +55,9 @@ function getInitialSettings(): GameSettings {
   const recommendedGraphics = detectRecommendedGraphics();
   const base: GameSettings = {
     sfxEnabled: true,
+    sfxVolume: 0.85,
     musicEnabled: true,
+    musicVolume: 0.85,
     voiceEnabled: true,
     voiceLanguage: 'bn',
     voiceVolume: 0.85,
@@ -115,10 +120,8 @@ export default function App() {
   const [currentLevelId, setCurrentLevelId] = useState<number>(1);
   const [runDeaths, setRunDeaths] = useState<number>(0);
   const [deathOverlay, setDeathOverlay] = useState<DeathEventPayload | null>(null);
-  const [levelClearData, setLevelClearData] = useState<{
-    levelId: number;
-    roast: string;
-  } | null>(null);
+  const [levelClearData, setLevelClearData] = useState<VictoryClearPayload | null>(null);
+  const victoryLockRef = useRef(false);
 
   const firstLevel = getLevel(1);
   const firstTier = getDifficultyTier(1);
@@ -215,7 +218,9 @@ export default function App() {
     soundEngine.setPreferences(
       settings.sfxEnabled,
       settings.musicEnabled,
-      settings.voiceEnabled
+      settings.voiceEnabled,
+      settings.sfxVolume ?? 0.85,
+      settings.musicVolume ?? 0.85
     );
     homeVoiceEngine.setConfig({
       enabled: settings.voiceEnabled,
@@ -236,6 +241,9 @@ export default function App() {
 
     if (!settings.musicEnabled || (isTouchDevice && isPortrait)) {
       soundEngine.stopMusic();
+    } else if (screen === 'FINAL_VICTORY' || (screen === 'PLAYING' && levelClearData !== null)) {
+      homeVoiceEngine.deactivate();
+      soundEngine.playVictoryMusic();
     } else if (screen === 'PLAYING') {
       homeVoiceEngine.deactivate();
       soundEngine.playGameplayMusic();
@@ -244,7 +252,7 @@ export default function App() {
     } else {
       soundEngine.stopMusic();
     }
-  }, [settings, screen, returnScreen, isTouchDevice, isPortrait]);
+  }, [settings, screen, returnScreen, levelClearData, isTouchDevice, isPortrait]);
 
   const handleEngineDeath = useCallback((payload: DeathEventPayload) => {
     setDeathOverlay(payload);
@@ -263,12 +271,31 @@ export default function App() {
     });
   }, []);
 
-  const handleEngineLevelComplete = useCallback((levelId: number, roast: string) => {
-    const deathsHere = hudRef.current.deathsThisLevel;
-    const secretsHere = hudRef.current.secretsFound;
+  const handleEngineLevelComplete = useCallback((payload: VictoryEnginePayload) => {
+    if (victoryLockRef.current) return;
+    victoryLockRef.current = true;
+
+    const {
+      levelId,
+      roastMessage,
+      timeTakenSec,
+      deathsThisLevel,
+      secretsFound,
+      trapTypesEncountered,
+      victoryStyle,
+      reactionMood,
+    } = payload;
+
+    const prevRecord = progressRef.current;
+    const prevBestDeaths = prevRecord.bestDeathsPerLevel[levelId];
+    const nextBestDeaths =
+      prevBestDeaths === undefined ? deathsThisLevel : Math.min(prevBestDeaths, deathsThisLevel);
+    const prevBestTime = prevRecord.bestTimePerLevel?.[levelId] ?? null;
+    const isNewBestTime = prevBestTime === null || timeTakenSec < prevBestTime;
+    const nextBestTime =
+      prevBestTime === null ? timeTakenSec : Math.min(prevBestTime, timeTakenSec);
+
     setProgress((prev) => {
-      const prevBest = prev.bestDeathsPerLevel[levelId];
-      const nextBest = prevBest === undefined ? deathsHere : Math.min(prevBest, deathsHere);
       const completed = prev.completedLevels.includes(levelId)
         ? prev.completedLevels
         : [...prev.completedLevels, levelId];
@@ -278,17 +305,36 @@ export default function App() {
       if (levelId >= 31) challenges.add('এক্সট্রিম যোদ্ধা');
       if (levelId >= 61) challenges.add('নাইটমেয়ার বিজয়ী');
       if (levelId >= 101) challenges.add('ডেভিল সারভাইভার');
-      if (secretsHere > 0) challenges.add('গোপন পথ আবিষ্কারক');
-      if (deathsHere === 0) challenges.add('শূন্য মৃত্যু জাদুকর');
+      if (secretsFound > 0) challenges.add('গোপন পথ আবিষ্কারক');
+      if (deathsThisLevel === 0) challenges.add('শূন্য মৃত্যু জাদুকর');
       return {
         ...prev,
         unlockedLevel: Math.max(prev.unlockedLevel, levelId + 1),
         completedLevels: completed,
-        bestDeathsPerLevel: { ...prev.bestDeathsPerLevel, [levelId]: nextBest },
+        bestDeathsPerLevel: { ...prev.bestDeathsPerLevel, [levelId]: nextBestDeaths },
+        bestTimePerLevel: { ...(prev.bestTimePerLevel ?? {}), [levelId]: nextBestTime },
         unlockedChallenges: Array.from(challenges),
       };
     });
-    setLevelClearData({ levelId, roast });
+
+    setLevelClearData({
+      levelId,
+      levelTitle: hudRef.current.levelTitle,
+      worldNameBn: hudRef.current.worldNameBn,
+      difficultyNameBn: hudRef.current.difficultyNameBn,
+      roast: roastMessage,
+      timeTakenSec,
+      deathsThisLevel,
+      attemptsCount: deathsThisLevel + 1,
+      secretsFound,
+      trapTypesEncountered,
+      victoryStyle,
+      reactionMood,
+      isNewBestTime,
+      previousBestTimeSec: prevBestTime,
+      bestDeaths: nextBestDeaths,
+      isZeroDeath: deathsThisLevel === 0,
+    });
   }, []);
 
   const handleFakeVictoryTrigger = useCallback(() => {
@@ -296,6 +342,8 @@ export default function App() {
   }, []);
 
   const handleFinalVictory = useCallback(() => {
+    if (victoryLockRef.current) return;
+    victoryLockRef.current = true;
     const deathsHere = hudRef.current.deathsThisLevel;
     const totalRun = runDeathsRef.current;
     setProgress((prev) => {
@@ -317,7 +365,6 @@ export default function App() {
         unlockedChallenges: Array.from(challenges),
       };
     });
-    soundEngine.stopMusic();
     setScreen('FINAL_VICTORY');
   }, []);
 
@@ -376,6 +423,10 @@ export default function App() {
 
     if (isActuallyPlaying && settings.musicEnabled) {
       soundEngine.playGameplayMusic();
+    } else if (screen === 'FINAL_VICTORY' || (screen === 'PLAYING' && levelClearData !== null)) {
+      if (settings.musicEnabled) {
+        soundEngine.playVictoryMusic();
+      }
     } else if (screen !== 'PLAYING' && screen !== 'TITLE_MENU' && returnScreen !== 'TITLE_MENU') {
       soundEngine.stopMusic();
     } else if (blockedByPortrait) {
@@ -401,6 +452,9 @@ export default function App() {
       if (isTouchDevice) {
         void requestLandscapeFullscreen();
       }
+      victoryTrollAI.dispose();
+      soundEngine.stopVoice();
+      victoryLockRef.current = false;
       setDeathOverlay(null);
       setLevelClearData(null);
       setCurrentLevelId(lvlId);
@@ -446,9 +500,13 @@ export default function App() {
   }, []);
 
   const handleFullRestart = useCallback(() => {
+    victoryTrollAI.dispose();
+    soundEngine.stopVoice();
+    victoryLockRef.current = false;
     setDeathOverlay(null);
     setLevelClearData(null);
     engineRef.current?.restartLevelFull();
+    engineRef.current?.setPaused(false);
     setScreen('PLAYING');
   }, []);
 
@@ -457,7 +515,17 @@ export default function App() {
     startLevel(levelClearData.levelId + 1);
   }, [levelClearData, startLevel]);
 
+  const handleVictoryHome = useCallback(() => {
+    victoryTrollAI.dispose();
+    soundEngine.stopVoice();
+    victoryLockRef.current = false;
+    setLevelClearData(null);
+    setReturningToHome(true);
+    setScreen('TITLE_MENU');
+  }, []);
+
   const handleStartPhase2 = useCallback(() => {
+    victoryLockRef.current = false;
     setScreen('PLAYING');
     engineRef.current?.enterBossPhase2();
     engineRef.current?.setPaused(false);
@@ -517,6 +585,11 @@ export default function App() {
       {screen === 'TITLE_MENU' && (
         <TitleScreen
           playerName={playerName}
+          playerStats={{
+            unlockedLevel: progress.unlockedLevel,
+            totalDeaths: progress.totalDeaths,
+            completedCount: progress.completedLevels.length,
+          }}
           sfxEnabled={settings.sfxEnabled}
           musicEnabled={settings.musicEnabled}
           voiceEnabled={settings.voiceEnabled}
@@ -595,7 +668,7 @@ export default function App() {
           }}
           className="relative w-full h-full flex items-center justify-center bg-[#040408]"
         >
-          <div className="relative w-full h-full max-w-full max-h-full aspect-video flex items-center justify-center rounded-xl overflow-hidden border border-white/10 shadow-[0_0_70px_rgba(0,0,0,0.95)]">
+          <div className="relative w-[min(100%,calc((100dvh-12px)*16/9))] h-[min(100%,calc((100vw-12px)*9/16))] aspect-video flex items-center justify-center rounded-xl overflow-hidden border border-white/10 shadow-[0_0_70px_rgba(0,0,0,0.95)]">
             <canvas
               ref={canvasRef}
               width={VIEWPORT_WIDTH}
@@ -745,16 +818,21 @@ export default function App() {
         />
       )}
 
-      {/* Level Clear Overlay */}
+      {/* Ultra Premium Victory & Unlimited AI Troll Overlay */}
       {screen === 'PLAYING' && levelClearData && (
-        <LevelClearOverlay
-          levelId={levelClearData.levelId}
+        <VictoryOverlay
+          data={levelClearData}
+          playerName={playerName || 'বীর'}
+          totalDeaths={progress.totalDeaths}
           worldNameBn={hud.worldNameBn}
           difficultyNameBn={hud.difficultyNameBn}
-          roastMessage={levelClearData.roast}
-          deathsThisLevel={hud.deathsThisLevel}
-          secretsFound={hud.secretsFound}
+          graphics={settings.graphics}
+          voiceEnabled={settings.voiceEnabled}
+          voiceVolume={settings.voiceVolume}
+          voiceLanguage={settings.voiceLanguage}
+          onReplay={handleFullRestart}
           onNextLevel={handleNextLevel}
+          onHome={handleVictoryHome}
         />
       )}
 

@@ -20,6 +20,17 @@ import {
 } from './themes';
 import { trollDeck } from './trollMessages';
 import { computeHunterTerritory, stepUndergroundHunter } from './undergroundHunter';
+import {
+  ReusableSlotPool,
+  WorldIntegrityMonitor,
+  WorldMapVisibilityManager,
+  computeHazardChunkSpan,
+  computePlatformChunkSpan,
+  isFiniteNumber,
+  sanitizeFinite,
+  type WorldIntegrityEvent,
+  type WorldVisibilityWindow,
+} from './worldStability';
 import type {
   AIDebugSnapshot,
   CheckpointDef,
@@ -34,10 +45,14 @@ import type {
   PlatformDef,
   TrapBrainState,
   TrapPersonality,
+  TrapTacticMode,
   TriggerZoneDef,
   TrollButtonDef,
   UndergroundHunterState,
+  VictoryAnimationStyle,
+  VictoryCharacterReaction,
 } from './types';
+import { VICTORY_STYLE_META, victoryManager } from './victorySystem';
 
 interface RuntimePlatform extends PlatformDef {
   origX: number;
@@ -63,6 +78,7 @@ interface RuntimePlatform extends PlatformDef {
   atTeleportDest: boolean;
   chunkMin: number;
   chunkMax: number;
+  essential?: boolean;
   aiState?: TrapBrainState;
 }
 
@@ -83,7 +99,16 @@ interface RuntimeHazard extends HazardDef {
   enableTracking: boolean;
   emergeTimer: number;
   hunterState: UndergroundHunterState;
+  attacked: boolean;
+  attackTimer: number;
+  attackCooldown: number;
+  attackDir: 1 | -1;
+  facingDir: number;
+  runCycle: number;
   scrapeCooldown: number;
+  pendingDelayActive: boolean;
+  pendingDelayTimer: number;
+  tacticMode?: TrapTacticMode;
   aiState?: TrapBrainState;
 }
 
@@ -102,10 +127,21 @@ interface RuntimeButton extends TrollButtonDef {
   pressed: boolean;
 }
 
+export interface VictoryEnginePayload {
+  levelId: number;
+  roastMessage: string;
+  timeTakenSec: number;
+  deathsThisLevel: number;
+  secretsFound: number;
+  trapTypesEncountered: string[];
+  victoryStyle: VictoryAnimationStyle;
+  reactionMood: VictoryCharacterReaction;
+}
+
 export interface EngineCallbacks {
   onHudUpdate: (hud: HudSnapshot) => void;
   onPlayerDeath: (payload: DeathEventPayload) => void;
-  onLevelComplete: (levelId: number, roastMessage: string) => void;
+  onLevelComplete: (payload: VictoryEnginePayload) => void;
   onFakeVictoryTrigger: () => void;
   onFinalVictory: () => void;
 }
@@ -117,7 +153,6 @@ const JUMP_VEL = 560;
 const BASE_GRAVITY = 1450;
 const COYOTE_TIME = 0.1;
 const JUMP_BUFFER = 0.12;
-const CHUNK_WIDTH = 640;
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
@@ -166,7 +201,23 @@ export class GameEngine {
   private landAnimTimer = 0;
   private victoryPoseActive = false;
   private victoryPoseTimer = 0;
-  private pendingWinData: { levelId: number; roast: string; isFinal: boolean } | null = null;
+  private victoryElapsed = 0;
+  private victoryStyle: VictoryAnimationStyle = 'golden_celebration';
+  private victoryFlashAlpha = 0;
+  private victoryFocusX = 0;
+  private victoryFocusY = 0;
+  private victoryConfettiCooldown = 0;
+  private pendingWinData: {
+    levelId: number;
+    roast: string;
+    isFinal: boolean;
+    timeTakenSec: number;
+    deathsThisLevel: number;
+    secretsFound: number;
+    trapTypesEncountered: string[];
+    victoryStyle: VictoryAnimationStyle;
+    reactionMood: VictoryCharacterReaction;
+  } | null = null;
   private trail: Array<{ x: number; y: number }> = [];
   private scarfPoints: Array<{ x: number; y: number }> = [];
 
@@ -181,7 +232,7 @@ export class GameEngine {
   private jumpJustPressed = false;
   private jumpReleased = false;
 
-  // Runtime world objects & Chunk streaming
+  // Runtime world objects & World Stability Systems
   private platforms: RuntimePlatform[] = [];
   private hazards: RuntimeHazard[] = [];
   private doors: RuntimeDoor[] = [];
@@ -189,6 +240,11 @@ export class GameEngine {
   private gravityZones: GravityZoneDef[] = [];
   private buttons: RuntimeButton[] = [];
   private triggers: TriggerZoneDef[] = [];
+  private authoritativePlatforms: PlatformDef[] = [];
+  private visibilityManager = new WorldMapVisibilityManager();
+  private integrityMonitor = new WorldIntegrityMonitor();
+  private lastSafeGroundedPos = { x: 60, y: 420 };
+  private isDestroyed = false;
 
   // Camera, Environmental Events & VFX state
   private camX = 0;
@@ -222,10 +278,13 @@ export class GameEngine {
   private idleWarned = false;
   private idleAnvil: { x: number; y: number; vy: number; active: boolean } | null = null;
 
-  // FX pools
-  private particles: Particle[] = [];
-  private shockwaves: Shockwave[] = [];
-  private floatingTags: FloatingTag[] = [];
+  // Fixed-capacity FX pools (zero unbounded allocation over long sessions)
+  private particlePool = new ReusableSlotPool<Particle>(180);
+  private shockwavePool = new ReusableSlotPool<Shockwave>(24);
+  private tagPool = new ReusableSlotPool<FloatingTag>(18);
+  private particles: Particle[] = this.particlePool.items;
+  private shockwaves: Shockwave[] = this.shockwavePool.items;
+  private floatingTags: FloatingTag[] = this.tagPool.items;
   private bgMotes: Array<{ x: number; y: number; r: number; s: number; a: number }> = [];
   private lastHudPush = 0;
 
@@ -317,6 +376,7 @@ export class GameEngine {
   }
 
   destroy(): void {
+    this.isDestroyed = true;
     this.stop();
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
@@ -464,6 +524,9 @@ export class GameEngine {
     this.landAnimTimer = 0;
     this.victoryPoseActive = false;
     this.victoryPoseTimer = 0;
+    this.victoryElapsed = 0;
+    this.victoryFlashAlpha = 0;
+    this.victoryConfettiCooldown = 0;
     this.pendingWinData = null;
     this.deathAnimTimer = 0;
     this.trail = [];
@@ -508,52 +571,12 @@ export class GameEngine {
     this.idleTimer = 0;
     this.idleWarned = false;
     this.idleAnvil = null;
-    this.floatingTags = [];
-    this.particles = [];
-    this.shockwaves = [];
+    this.tagPool.clear();
+    this.particlePool.clear();
+    this.shockwavePool.clear();
 
-    this.platforms = src.platforms.map((p) => {
-      const spanMinX =
-        p.kind === 'rotating'
-          ? (p.pivotX ?? p.x) - (p.orbitRadiusX ?? 75) - p.w
-          : Math.min(p.x, p.x + (p.dx ?? 0));
-      const spanMaxX =
-        p.kind === 'rotating'
-          ? (p.pivotX ?? p.x) + (p.orbitRadiusX ?? 75) + p.w
-          : Math.max(p.x + p.w, p.x + p.w + (p.dx ?? 0));
-
-      return {
-        ...p,
-        origX: p.x,
-        origY: p.y,
-        vx: 0,
-        vy: 0,
-        phase: p.phaseOffset ?? 0,
-        reversedMid: false,
-        crumbleTimer: p.crumbleDelay ?? (p.kind === 'hidden_hole' ? 0.14 : 0.35),
-        crumbling: false,
-        broken: false,
-        revealed:
-          p.kind !== 'invisible_block' &&
-          p.kind !== 'invisible_safe' &&
-          p.kind !== 'hidden_hole' &&
-          p.kind !== 'falling_trap' &&
-          !p.disguised,
-        falling: false,
-        fallVy: 0,
-        active: !p.activateOnTriggerId && !(p.kind === 'invisible_block' && p.appearOnTriggerId),
-        revealFlash: 0,
-        shimmerAlpha: 0,
-        isPhasedOut: false,
-        phaseFraction: 0,
-        phaseTimer: (p.phaseOffset ?? 0) % ((p.activeDuration ?? 2.2) + (p.offDuration ?? 1.0)),
-        teleportTimer: 0,
-        teleportFlash: 0,
-        atTeleportDest: false,
-        chunkMin: Math.floor(spanMinX / CHUNK_WIDTH),
-        chunkMax: Math.floor(spanMaxX / CHUNK_WIDTH),
-      };
-    });
+    this.authoritativePlatforms = src.platforms.map((p) => ({ ...p }));
+    this.platforms = src.platforms.map((p) => this.buildRuntimePlatform(p));
 
     this.doors = src.doors.map((d) => ({
       ...d,
@@ -571,8 +594,14 @@ export class GameEngine {
         this.doors,
         this.currentLevel.id
       );
-      const spanMinX = Math.min(h.x, h.x + (h.moveRangeX ?? 0), territory.minX);
-      const spanMaxX = Math.max(h.x + h.w, h.x + h.w + (h.moveRangeX ?? 0), territory.maxX);
+      const chunkSpan = computeHazardChunkSpan({
+        x: h.x,
+        w: h.w,
+        origX: h.x,
+        moveRangeX: h.moveRangeX,
+        minX: territory.minX,
+        maxX: territory.maxX,
+      });
       return {
         ...h,
         hunterType: territory.hunterType,
@@ -581,7 +610,15 @@ export class GameEngine {
         enableTracking: territory.enabled,
         emergeTimer: 0,
         hunterState: h.kind === 'pop_spike' ? 'underground_idle' : 'hunting',
+        attacked: false,
+        attackTimer: 0,
+        attackCooldown: 0,
+        attackDir: 1,
+        facingDir: 1,
+        runCycle: 0,
         scrapeCooldown: 0,
+        pendingDelayActive: false,
+        pendingDelayTimer: 0,
         origX: h.x,
         origY: h.y,
         vx: 0,
@@ -593,10 +630,21 @@ export class GameEngine {
         moveDir: 1,
         activated: h.kind !== 'pop_spike' && !h.stealth && !h.activateOnTriggerId,
         revealFlash: 0,
-        chunkMin: Math.floor(spanMinX / CHUNK_WIDTH),
-        chunkMax: Math.floor(spanMaxX / CHUNK_WIDTH),
+        chunkMin: chunkSpan.chunkMin,
+        chunkMax: chunkSpan.chunkMax,
       };
     });
+
+    const sanitized = this.integrityMonitor.sanitizeEntityLists(
+      this.platforms,
+      this.hazards,
+      this.elapsedTime
+    );
+    this.platforms = sanitized.platforms;
+    this.hazards = sanitized.hazards;
+    this.visibilityManager.markEssentialPlatforms(this.platforms, this.activeSpawn, this.doors);
+    this.visibilityManager.syncDynamicChunkBounds(this.platforms, this.hazards);
+    this.lastSafeGroundedPos = { x: this.px, y: this.py };
 
     this.checkpoints = (this.isPhase2 ? [] : this.currentLevel.checkpoints ?? []).map((c) => ({
       ...c,
@@ -610,7 +658,7 @@ export class GameEngine {
     }));
     this.triggers = src.triggers ? [...src.triggers] : [];
 
-    // Register autonomous trap AI network (Devil Brain X.2)
+    // Register autonomous trap AI network (DEVIL BRAIN X.3) & apply per-attempt tactic offsets
     devilBrain.clearTraps();
     devilBrain.beginLevelSession(this.currentLevel.id);
 
@@ -632,7 +680,7 @@ export class GameEngine {
               ? 'intelligent_platform'
               : 'mimic');
         p.aiPersonality = personality;
-        devilBrain.registerTrap({
+        const reg = devilBrain.registerTrap({
           id: p.id,
           kind: p.kind,
           x: p.x,
@@ -642,6 +690,13 @@ export class GameEngine {
           personality,
           groupId: p.aiGroupId,
         });
+        // Apply per-attempt phase offset so moving/phasing platforms vary timing on repeated attempts
+        if (p.kind === 'moving' || p.kind === 'rotating') {
+          p.phase = (p.phaseOffset ?? 0) + reg.phaseShiftOffset * 0.45;
+        } else if (p.kind === 'temp_safe') {
+          const cycle = (p.activeDuration ?? 2.1) + (p.offDuration ?? 1.05);
+          p.phaseTimer = ((p.phaseOffset ?? 0) + reg.phaseShiftOffset * 0.5) % cycle;
+        }
       }
     }
 
@@ -661,7 +716,7 @@ export class GameEngine {
                   ? 'hunter'
                   : 'guardian');
       h.aiPersonality = personality;
-      devilBrain.registerTrap({
+      const reg = devilBrain.registerTrap({
         id: h.id,
         kind: h.kind,
         x: h.x,
@@ -671,25 +726,84 @@ export class GameEngine {
         personality,
         groupId: h.aiGroupId,
       });
+      h.tacticMode = reg.tacticMode;
+      h.aiState = reg.state;
     }
     if (this.isPhase2) {
       devilBrain.notifyBossPhase(2, this.elapsedTime);
     }
   }
 
+  private buildRuntimePlatform = (p: PlatformDef): RuntimePlatform => {
+    const chunkSpan = computePlatformChunkSpan(p);
+    return {
+      ...p,
+      origX: p.x,
+      origY: p.y,
+      vx: 0,
+      vy: 0,
+      phase: p.phaseOffset ?? 0,
+      reversedMid: false,
+      crumbleTimer: p.crumbleDelay ?? (p.kind === 'hidden_hole' ? 0.14 : 0.35),
+      crumbling: false,
+      broken: false,
+      revealed:
+        p.kind !== 'invisible_block' &&
+        p.kind !== 'invisible_safe' &&
+        p.kind !== 'hidden_hole' &&
+        p.kind !== 'falling_trap' &&
+        !p.disguised,
+      falling: false,
+      fallVy: 0,
+      active: !p.activateOnTriggerId && !(p.kind === 'invisible_block' && p.appearOnTriggerId),
+      revealFlash: 0,
+      shimmerAlpha: 0,
+      isPhasedOut: false,
+      phaseFraction: 0,
+      phaseTimer: (p.phaseOffset ?? 0) % ((p.activeDuration ?? 2.2) + (p.offDuration ?? 1.0)),
+      teleportTimer: 0,
+      teleportFlash: 0,
+      atTeleportDest: false,
+      chunkMin: chunkSpan.chunkMin,
+      chunkMax: chunkSpan.chunkMax,
+      essential: p.kind === 'solid' && !p.activateOnTriggerId && !p.appearOnTriggerId,
+    };
+  };
+
   start(): void {
     if (this.rafId !== null) return;
+    this.isDestroyed = false;
     this.lastTimestamp = performance.now();
     const tick = (now: number) => {
+      if (this.isDestroyed) {
+        this.rafId = null;
+        return;
+      }
       const rawDt = (now - this.lastTimestamp) / 1000;
       this.lastTimestamp = now;
-      const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
+      const dt = isFiniteNumber(rawDt) ? Math.min(Math.max(rawDt, 0.001), 0.05) : 0.016;
 
-      if (!this.paused) {
-        this.update(dt);
+      try {
+        if (!this.paused) {
+          this.update(dt);
+        }
+        this.render();
+        this.integrityMonitor.recordRenderSuccess();
+      } catch (err) {
+        const failures = this.integrityMonitor.recordRenderFailure(this.elapsedTime, err);
+        this.recoverScalarsFromCorruption();
+        if (failures >= 2) {
+          try {
+            this.render();
+          } catch {
+            // Canvas recovery attempted; loop remains alive
+          }
+        }
       }
-      this.render();
-      this.rafId = requestAnimationFrame(tick);
+
+      if (!this.isDestroyed) {
+        this.rafId = requestAnimationFrame(tick);
+      }
     };
     this.rafId = requestAnimationFrame(tick);
   }
@@ -714,14 +828,26 @@ export class GameEngine {
 
   private spawnShockwave(x: number, y: number, color: string, maxRadius = 64): void {
     if (this.graphics.preset === 'low' || this.graphics.performanceMode) return;
-    this.shockwaves.push({
-      x,
-      y,
-      radius: 6,
-      maxRadius,
-      color,
-      life: 0.36,
-      maxLife: 0.36,
+    this.shockwavePool.push((slot) => {
+      if (slot) {
+        slot.x = x;
+        slot.y = y;
+        slot.radius = 6;
+        slot.maxRadius = maxRadius;
+        slot.color = color;
+        slot.life = 0.36;
+        slot.maxLife = 0.36;
+        return slot;
+      }
+      return {
+        x,
+        y,
+        radius: 6,
+        maxRadius,
+        color,
+        life: 0.36,
+        maxLife: 0.36,
+      };
     });
   }
 
@@ -740,36 +866,67 @@ export class GameEngine {
           ? 0.65
           : 1;
     const finalCount = Math.max(2, Math.round(count * mult));
-    const maxCap = this.graphics.particleQuality === 'low' ? 75 : 220;
 
     for (let i = 0; i < finalCount; i++) {
-      if (this.particles.length > maxCap) this.particles.shift();
       const angle = Math.random() * Math.PI * 2;
       const mag = (0.35 + Math.random() * 0.65) * speed;
-      this.particles.push({
-        x,
-        y,
-        vx: Math.cos(angle) * mag,
-        vy: Math.sin(angle) * mag - 45,
-        size: kind === 'debris' ? 4 + Math.random() * 5 : 2 + Math.random() * 4,
-        color,
-        life: 0.35 + Math.random() * 0.4,
-        maxLife: 0.75,
-        kind,
-        rot: Math.random() * Math.PI * 2,
-        vrot: (Math.random() - 0.5) * 12,
+      const vx = Math.cos(angle) * mag;
+      const vy = Math.sin(angle) * mag - 45;
+      const size = kind === 'debris' ? 4 + Math.random() * 5 : 2 + Math.random() * 4;
+      const life = 0.35 + Math.random() * 0.4;
+      const rot = Math.random() * Math.PI * 2;
+      const vrot = (Math.random() - 0.5) * 12;
+      this.particlePool.push((slot) => {
+        if (slot) {
+          slot.x = x;
+          slot.y = y;
+          slot.vx = vx;
+          slot.vy = vy;
+          slot.size = size;
+          slot.color = color;
+          slot.life = life;
+          slot.maxLife = 0.75;
+          slot.kind = kind;
+          slot.rot = rot;
+          slot.vrot = vrot;
+          return slot;
+        }
+        return {
+          x,
+          y,
+          vx,
+          vy,
+          size,
+          color,
+          life,
+          maxLife: 0.75,
+          kind,
+          rot,
+          vrot,
+        };
       });
     }
   }
 
   private spawnTag(x: number, y: number, text: string, color = '#ff2e4c'): void {
-    this.floatingTags.push({
-      x,
-      y,
-      text,
-      color,
-      life: 1.35,
-      maxLife: 1.35,
+    this.tagPool.push((slot) => {
+      if (slot) {
+        slot.x = x;
+        slot.y = y;
+        slot.text = text;
+        slot.color = color;
+        slot.life = 1.35;
+        slot.maxLife = 1.35;
+        return slot;
+      }
+      return {
+        x,
+        y,
+        text,
+        color,
+        life: 1.35,
+        maxLife: 1.35,
+      };
     });
   }
 
@@ -873,13 +1030,41 @@ export class GameEngine {
     });
   }
 
-  private isChunkActive(chunkMin: number, chunkMax: number, minActive: number, maxActive: number): boolean {
-    return chunkMax >= minActive && chunkMin <= maxActive;
+  private recoverScalarsFromCorruption(): void {
+    const fixed = this.integrityMonitor.verifyAndRecoverScalars({
+      elapsedSec: this.elapsedTime,
+      px: this.px,
+      py: this.py,
+      pvx: this.pvx,
+      pvy: this.pvy,
+      camX: this.camX,
+      camY: this.camY,
+      cameraZoom: this.cameraZoom,
+      targetZoom: this.targetZoom,
+      scaleX: this.scaleX,
+      scaleY: this.scaleY,
+      worldWidth: this.worldWidth,
+      worldHeight: this.worldHeight,
+      viewportWidth: VIEWPORT_WIDTH,
+      viewportHeight: VIEWPORT_HEIGHT,
+      safePoint: this.lastSafeGroundedPos,
+    });
+    this.px = fixed.px;
+    this.py = fixed.py;
+    this.pvx = fixed.pvx;
+    this.pvy = fixed.pvy;
+    this.camX = fixed.camX;
+    this.camY = fixed.camY;
+    this.cameraZoom = fixed.cameraZoom;
+    this.targetZoom = fixed.targetZoom;
+    this.scaleX = fixed.scaleX;
+    this.scaleY = fixed.scaleY;
   }
 
   private update(dt: number): void {
     this.elapsedTime += dt;
     this.levelTime += dt;
+    this.recoverScalarsFromCorruption();
 
     if (this.levelTransitionAlpha > 0) {
       this.levelTransitionAlpha = Math.max(0, this.levelTransitionAlpha - dt * 2.6);
@@ -910,7 +1095,7 @@ export class GameEngine {
       }
     }
 
-    // Decay screen shake, particles, shockwaves
+    // Decay screen shake, particles, shockwaves (O(1) swap-remove on pooled buffers)
     this.shakeMagnitude *= Math.pow(0.015, dt);
     if (this.shakeMagnitude < 0.15) this.shakeMagnitude = 0;
 
@@ -923,7 +1108,7 @@ export class GameEngine {
       if (p.rot !== undefined && p.vrot !== undefined) {
         p.rot += p.vrot * dt;
       }
-      if (p.life <= 0) this.particles.splice(i, 1);
+      if (p.life <= 0) this.particlePool.swapRemove(i);
     }
 
     for (let i = this.shockwaves.length - 1; i >= 0; i--) {
@@ -931,14 +1116,14 @@ export class GameEngine {
       sw.life -= dt;
       const prog = 1 - Math.max(0, sw.life / sw.maxLife);
       sw.radius = 6 + (sw.maxRadius - 6) * (1 - Math.pow(1 - prog, 2));
-      if (sw.life <= 0) this.shockwaves.splice(i, 1);
+      if (sw.life <= 0) this.shockwavePool.swapRemove(i);
     }
 
     for (let i = this.floatingTags.length - 1; i >= 0; i--) {
       const tag = this.floatingTags[i];
       tag.life -= dt;
       tag.y -= 28 * dt;
-      if (tag.life <= 0) this.floatingTags.splice(i, 1);
+      if (tag.life <= 0) this.tagPool.swapRemove(i);
     }
 
     if (this.hitstopTimer > 0) {
@@ -953,15 +1138,71 @@ export class GameEngine {
 
     if (this.victoryPoseActive) {
       this.victoryPoseTimer -= dt;
+      this.victoryElapsed += dt;
+      this.victoryFlashAlpha = Math.max(0, this.victoryFlashAlpha - dt * 1.45);
+      this.cameraZoom += (this.targetZoom - this.cameraZoom) * Math.min(1, dt * 5.2);
+
+      // Gentle celebration camera focus toward player/door
+      const focusCamX = clamp(
+        this.victoryFocusX - VIEWPORT_WIDTH * 0.5,
+        0,
+        Math.max(0, this.worldWidth - VIEWPORT_WIDTH)
+      );
+      const focusCamY = clamp(
+        this.victoryFocusY - VIEWPORT_HEIGHT * 0.54,
+        0,
+        Math.max(0, this.worldHeight - VIEWPORT_HEIGHT)
+      );
+      this.camX += (focusCamX - this.camX) * Math.min(1, dt * 4.5);
+      this.camY += (focusCamY - this.camY) * Math.min(1, dt * 4.5);
+
+      // Periodic golden/crimson celebration confetti sparks during cinematic showcase
+      this.victoryConfettiCooldown -= dt;
+      if (this.victoryConfettiCooldown <= 0 && this.victoryPoseTimer > 0.12) {
+        this.victoryConfettiCooldown =
+          this.graphics.particleQuality === 'low' || this.graphics.performanceMode ? 0.28 : 0.14;
+        const meta = VICTORY_STYLE_META[this.victoryStyle];
+        const palette = meta.confettiPalette;
+        const pickA = palette[Math.floor(Math.random() * palette.length)];
+        const pickB = palette[Math.floor(Math.random() * palette.length)];
+        const spreadX = (Math.random() - 0.5) * 140;
+        this.spawnParticles(
+          this.px + PLAYER_W / 2 + spreadX,
+          this.py - 18,
+          pickA,
+          4,
+          145,
+          'confetti'
+        );
+        this.spawnParticles(
+          this.px + PLAYER_W / 2 - spreadX * 0.5,
+          this.py - 10,
+          pickB,
+          3,
+          130,
+          'star'
+        );
+      }
+
       if (this.victoryPoseTimer <= 0 && this.pendingWinData) {
         const win = this.pendingWinData;
         this.pendingWinData = null;
         this.victoryPoseActive = false;
+        this.victoryFlashAlpha = 0;
         this.paused = true;
         if (win.isFinal) {
           this.callbacks.onFinalVictory();
         } else {
-          this.callbacks.onLevelComplete(win.levelId, win.roast);
+          this.callbacks.onLevelComplete({
+            levelId: win.levelId,
+            roastMessage: win.roast,
+            timeTakenSec: win.timeTakenSec,
+            deathsThisLevel: win.deathsThisLevel,
+            secretsFound: win.secretsFound,
+            trapTypesEncountered: win.trapTypesEncountered,
+            victoryStyle: win.victoryStyle,
+            reactionMood: win.reactionMood,
+          });
         }
       }
       return;
@@ -980,9 +1221,14 @@ export class GameEngine {
       worldHeight: this.worldHeight,
     });
 
-    // Active chunk window around camera for streaming optimization
-    const minActiveChunk = Math.floor(this.camX / CHUNK_WIDTH) - 1;
-    const maxActiveChunk = Math.floor((this.camX + VIEWPORT_WIDTH) / CHUNK_WIDTH) + 1;
+    // Synchronize dynamic chunk bounds and compute bidirectional preload visibility window
+    this.visibilityManager.syncDynamicChunkBounds(this.platforms, this.hazards);
+    const visWindow = this.visibilityManager.computeWindow(
+      this.camX,
+      VIEWPORT_WIDTH,
+      this.px,
+      this.worldWidth
+    );
 
     // Timers
     if (this.landAnimTimer > 0) {
@@ -1031,7 +1277,7 @@ export class GameEngine {
     }
     this.cameraZoom += (this.targetZoom - this.cameraZoom) * Math.min(1, dt * 5.5);
 
-    // Smooth 2D World Camera Tracking with lookahead
+    // Smooth 2D World Camera Tracking with lookahead (safely finite-guarded)
     const targetCamX = clamp(
       this.px + PLAYER_W / 2 - VIEWPORT_WIDTH * 0.42 + this.facing * 45,
       0,
@@ -1049,7 +1295,7 @@ export class GameEngine {
     this.scaleX += (1 - this.scaleX) * Math.min(1, dt * 14);
     this.scaleY += (1 - this.scaleY) * Math.min(1, dt * 14);
 
-    // Update platforms in active chunks
+    // Update platforms in active chunks (never unload essential terrain)
     for (const plat of this.platforms) {
       if (plat.revealFlash > 0) {
         plat.revealFlash = Math.max(0, plat.revealFlash - dt);
@@ -1058,7 +1304,16 @@ export class GameEngine {
         plat.teleportFlash = Math.max(0, plat.teleportFlash - dt);
       }
       if (plat.broken) continue;
-      if (!this.isChunkActive(plat.chunkMin, plat.chunkMax, minActiveChunk, maxActiveChunk)) continue;
+      if (
+        !this.visibilityManager.isEntityInActiveWindow(
+          plat.chunkMin,
+          plat.chunkMax,
+          visWindow,
+          Boolean(plat.essential)
+        )
+      ) {
+        continue;
+      }
 
       const aiNode = devilBrain.getTrapNode(plat.id);
       if (aiNode) {
@@ -1074,8 +1329,8 @@ export class GameEngine {
         const t = (Math.sin(plat.phase - Math.PI / 2) + 1) * 0.5;
         plat.x = plat.origX + (plat.dx ?? 0) * t;
         plat.y = plat.origY + (plat.dy ?? 0) * t;
-        plat.vx = (plat.x - prevX) / dt;
-        plat.vy = (plat.y - prevY) / dt;
+        plat.vx = clamp((plat.x - prevX) / Math.max(dt, 0.001), -480, 480);
+        plat.vy = clamp((plat.y - prevY) / Math.max(dt, 0.001), -480, 480);
 
         if (plat.reverseOnMid && !plat.reversedMid && Math.abs(t - 0.5) < 0.08 && this.onGround) {
           const onThis =
@@ -1104,8 +1359,8 @@ export class GameEngine {
         const ry = plat.orbitRadiusY ?? 42;
         plat.x = pivotX + Math.cos(plat.phase) * rx - plat.w / 2;
         plat.y = pivotY + Math.sin(plat.phase) * ry - plat.h / 2;
-        plat.vx = (plat.x - prevX) / dt;
-        plat.vy = (plat.y - prevY) / dt;
+        plat.vx = clamp((plat.x - prevX) / Math.max(dt, 0.001), -480, 480);
+        plat.vy = clamp((plat.y - prevY) / Math.max(dt, 0.001), -480, 480);
       }
 
       if (plat.kind === 'teleport' && plat.active) {
@@ -1315,13 +1570,22 @@ export class GameEngine {
     this.pvy += BASE_GRAVITY * this.gravityScale * dt;
     this.pvy = clamp(this.pvy, -920, 920);
 
-    // Horizontal movement & active-chunk collision
+    // Horizontal movement & seam-safe active-chunk collision
     this.px += this.pvx * dt;
     if (this.px < 0) this.px = 0;
     if (this.px + PLAYER_W > this.worldWidth) this.px = this.worldWidth - PLAYER_W;
 
     for (const plat of this.platforms) {
-      if (!this.isChunkActive(plat.chunkMin, plat.chunkMax, minActiveChunk, maxActiveChunk)) continue;
+      if (
+        !this.visibilityManager.isEntityInActiveWindow(
+          plat.chunkMin,
+          plat.chunkMax,
+          visWindow,
+          Boolean(plat.essential)
+        )
+      ) {
+        continue;
+      }
       if (
         plat.broken ||
         !plat.active ||
@@ -1333,6 +1597,13 @@ export class GameEngine {
       }
       if (plat.kind === 'invisible_block' && !plat.revealed) continue;
       if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, plat.x, plat.y, plat.w, plat.h)) {
+        // Prevent catching on flat floor/ceiling seams between flush adjacent platforms
+        const overlapY = Math.min(this.py + PLAYER_H, plat.y + plat.h) - Math.max(this.py, plat.y);
+        const onTopEdge = Math.abs(this.py + PLAYER_H - plat.y) <= 5.5;
+        const onBotEdge = Math.abs(this.py - (plat.y + plat.h)) <= 5.5;
+        if (overlapY <= 5.5 || onTopEdge || onBotEdge) {
+          continue;
+        }
         if (this.pvx > 0) {
           this.px = plat.x - PLAYER_W;
         } else if (this.pvx < 0) {
@@ -1341,99 +1612,155 @@ export class GameEngine {
       }
     }
 
-    // Vertical movement & active-chunk collision
+    // Swept vertical movement & active-chunk collision (prevents tunneling through thin platforms & side-wall snapping)
     const wasOnGround = this.onGround;
+    const prevPy = this.py;
+    const totalDy = this.pvy * dt;
+    const subSteps = Math.max(1, Math.min(4, Math.ceil(Math.abs(totalDy) / 10)));
+    const stepDy = totalDy / subSteps;
+
     this.onGround = false;
-    this.py += this.pvy * dt;
+    let carriedPlatform: RuntimePlatform | null = null;
 
-    for (const plat of this.platforms) {
-      if (!this.isChunkActive(plat.chunkMin, plat.chunkMax, minActiveChunk, maxActiveChunk)) continue;
-      if (plat.broken || !plat.active || plat.isPhasedOut || plat.kind === 'falling_trap') continue;
-      if (plat.kind === 'invisible_block' && plat.appearOnTriggerId && !plat.revealed) continue;
-      if (!this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, plat.x, plat.y, plat.w, plat.h)) continue;
+    for (let stepIdx = 0; stepIdx < subSteps; stepIdx++) {
+      const stepStartPy = this.py;
+      this.py += stepDy;
 
-      if (plat.kind === 'fake_solid') {
-        plat.broken = true;
-        this.chromaticTimer = 0.18;
-        this.addShake(5);
-        this.spawnShockwave(plat.x + plat.w / 2, plat.y + plat.h / 2, '#a855f7', 58);
-        this.spawnParticles(plat.x + plat.w / 2, plat.y + plat.h / 2, '#9d4edd', 16, 165, 'debris');
-        this.spawnParticles(plat.x + plat.w / 2, plat.y + plat.h / 2, '#e879f9', 8, 100, 'smoke');
-        this.spawnTag(plat.x + plat.w / 2, plat.y - 12, 'ধোঁকা!', '#e879f9');
-        soundEngine.playFloorBreak();
-        this.totalTrolls += 1;
-        continue;
-      }
+      for (const plat of this.platforms) {
+        if (
+          !this.visibilityManager.isEntityInActiveWindow(
+            plat.chunkMin,
+            plat.chunkMax,
+            visWindow,
+            Boolean(plat.essential)
+          )
+        ) {
+          continue;
+        }
+        if (plat.broken || !plat.active || plat.isPhasedOut || plat.kind === 'falling_trap') continue;
+        if (plat.kind === 'invisible_block' && plat.appearOnTriggerId && !plat.revealed) continue;
+        if (!this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, plat.x, plat.y, plat.w, plat.h)) continue;
 
-      if (plat.kind === 'invisible_block' && !plat.revealed) {
-        plat.revealed = true;
-        plat.revealFlash = 0.35;
-        this.totalTrolls += 1;
-        this.surpriseTimer = 0.65;
-        this.addShake(5);
-        soundEngine.playWallSlam();
-        this.spawnShockwave(plat.x + plat.w / 2, plat.y + plat.h / 2, '#ff2e4c', 48);
-        this.spawnParticles(plat.x + plat.w / 2, plat.y + plat.h / 2, '#ff2e4c', 12, 130, 'spark');
-        this.spawnTag(plat.x + plat.w / 2, plat.y - 12, 'ঠাস!', '#ff2e4c');
-      }
+        if (plat.kind === 'fake_solid') {
+          plat.broken = true;
+          this.chromaticTimer = 0.18;
+          this.addShake(5);
+          this.spawnShockwave(plat.x + plat.w / 2, plat.y + plat.h / 2, '#a855f7', 58);
+          this.spawnParticles(plat.x + plat.w / 2, plat.y + plat.h / 2, '#9d4edd', 16, 165, 'debris');
+          this.spawnParticles(plat.x + plat.w / 2, plat.y + plat.h / 2, '#e879f9', 8, 100, 'smoke');
+          this.spawnTag(plat.x + plat.w / 2, plat.y - 12, 'ধোঁকা!', '#e879f9');
+          soundEngine.playFloorBreak();
+          this.totalTrolls += 1;
+          continue;
+        }
 
-      if (plat.kind === 'invisible_safe' && !plat.revealed) {
-        plat.revealed = true;
-        plat.revealFlash = 0.25;
-        this.spawnParticles(plat.x + plat.w / 2, plat.y, '#22ff88', 8, 70, 'spark');
-      }
+        if (plat.kind === 'invisible_block' && !plat.revealed) {
+          plat.revealed = true;
+          plat.revealFlash = 0.35;
+          this.totalTrolls += 1;
+          this.surpriseTimer = 0.65;
+          this.addShake(5);
+          soundEngine.playWallSlam();
+          this.spawnShockwave(plat.x + plat.w / 2, plat.y + plat.h / 2, '#ff2e4c', 48);
+          this.spawnParticles(plat.x + plat.w / 2, plat.y + plat.h / 2, '#ff2e4c', 12, 130, 'spark');
+          this.spawnTag(plat.x + plat.w / 2, plat.y - 12, 'ঠাস!', '#ff2e4c');
+        }
 
-      if (this.pvy >= 0) {
-        this.py = plat.y - PLAYER_H;
-        this.pvy = 0;
-        if (this.gravityScale > 0) {
-          this.onGround = true;
-          if (!wasOnGround) {
-            this.scaleX = 1.24;
-            this.scaleY = 0.78;
-            this.landAnimTimer = 0.13;
-            soundEngine.playLand();
-            devilBrain.recordLanding(this.px, plat.x + plat.w / 2, plat.w);
-            this.spawnParticles(this.px + PLAYER_W / 2, this.py + PLAYER_H, '#a1a1aa', 5, 60, 'smoke');
+        if (plat.kind === 'invisible_safe' && !plat.revealed) {
+          plat.revealed = true;
+          plat.revealFlash = 0.25;
+          this.spawnParticles(plat.x + plat.w / 2, plat.y, '#22ff88', 8, 70, 'spark');
+        }
+
+        const platMoveSlack = Math.abs(plat.vy) * dt + 8;
+        const enteredFromTop = stepStartPy + PLAYER_H <= plat.y + platMoveSlack;
+        const enteredFromBottom = stepStartPy >= plat.y + plat.h - platMoveSlack;
+
+        if (this.pvy >= 0 && (enteredFromTop || !enteredFromBottom)) {
+          // Only land on top if we genuinely approached from above (never snap up a side wall!)
+          if (!enteredFromTop && this.py + PLAYER_H - plat.y > 14) {
+            continue;
           }
-          if (plat.kind === 'moving' || plat.kind === 'rotating') {
-            this.px += plat.vx * dt;
-            if (plat.kind === 'rotating') {
-              this.py += plat.vy * dt;
+          this.py = plat.y - PLAYER_H;
+          this.pvy = 0;
+          if (this.gravityScale > 0) {
+            this.onGround = true;
+            if (!wasOnGround) {
+              this.scaleX = 1.24;
+              this.scaleY = 0.78;
+              this.landAnimTimer = 0.13;
+              soundEngine.playLand();
+              devilBrain.recordLanding(this.px, plat.x + plat.w / 2, plat.w);
+              this.spawnParticles(this.px + PLAYER_W / 2, this.py + PLAYER_H, '#a1a1aa', 5, 60, 'smoke');
             }
-          }
-          if (plat.kind === 'crumble' && !plat.crumbling) {
-            plat.crumbling = true;
-            plat.revealed = true;
-            plat.revealFlash = 0.22;
-            if (plat.disguised) {
+            if (plat.kind === 'moving' || plat.kind === 'rotating') {
+              carriedPlatform = plat;
+            }
+            if (plat.kind === 'solid' && !plat.crumbling) {
+              this.lastSafeGroundedPos = { x: this.px, y: this.py };
+            }
+            if (plat.kind === 'crumble' && !plat.crumbling) {
+              plat.crumbling = true;
+              plat.revealed = true;
+              plat.revealFlash = 0.22;
+              if (plat.disguised) {
+                soundEngine.playFloorBreak();
+                this.addShake(3);
+                this.spawnParticles(plat.x + plat.w / 2, plat.y, '#f97316', 8, 95, 'debris');
+              }
+              this.spawnTag(plat.x + plat.w / 2, plat.y - 12, 'ভাঙছে!', '#f97316');
+            }
+            if (plat.kind === 'hidden_hole' && !plat.crumbling) {
+              plat.crumbling = true;
+              plat.revealed = true;
+              plat.revealFlash = 0.3;
+              this.totalTrolls += 1;
               soundEngine.playFloorBreak();
-              this.addShake(3);
-              this.spawnParticles(plat.x + plat.w / 2, plat.y, '#f97316', 8, 95, 'debris');
+              this.addShake(4);
+              this.spawnParticles(plat.x + plat.w / 2, plat.y + 4, '#ff2e4c', 10, 110, 'debris');
+              this.spawnTag(plat.x + plat.w / 2, plat.y - 14, 'গর্ত খুলেছে!', '#ff2e4c');
             }
-            this.spawnTag(plat.x + plat.w / 2, plat.y - 12, 'ভাঙছে!', '#f97316');
           }
-          if (plat.kind === 'hidden_hole' && !plat.crumbling) {
-            plat.crumbling = true;
-            plat.revealed = true;
-            plat.revealFlash = 0.3;
-            this.totalTrolls += 1;
-            soundEngine.playFloorBreak();
-            this.addShake(4);
-            this.spawnParticles(plat.x + plat.w / 2, plat.y + 4, '#ff2e4c', 10, 110, 'debris');
-            this.spawnTag(plat.x + plat.w / 2, plat.y - 14, 'গর্ত খুলেছে!', '#ff2e4c');
+        } else if (this.pvy < 0 && (enteredFromBottom || prevPy >= plat.y + plat.h - platMoveSlack)) {
+          this.py = plat.y + plat.h;
+          this.pvy = 0;
+          if (this.gravityScale < 0) {
+            this.onGround = true;
+            if (!wasOnGround) {
+              this.scaleX = 1.24;
+              this.scaleY = 0.78;
+              this.landAnimTimer = 0.13;
+              soundEngine.playLand();
+            }
+            if (plat.kind === 'moving' || plat.kind === 'rotating') {
+              carriedPlatform = plat;
+            }
           }
         }
-      } else if (this.pvy < 0) {
-        this.py = plat.y + plat.h;
-        this.pvy = 0;
-        if (this.gravityScale < 0) {
-          this.onGround = true;
-          if (!wasOnGround) {
-            this.scaleX = 1.24;
-            this.scaleY = 0.78;
-            this.landAnimTimer = 0.13;
-            soundEngine.playLand();
+      }
+    }
+
+    // Carry player smoothly with moving/rotating platform without wall clipping or sinking
+    if (carriedPlatform) {
+      this.px = clamp(
+        this.px + clamp(carriedPlatform.vx * dt, -14, 14),
+        0,
+        this.worldWidth - PLAYER_W
+      );
+      if (this.gravityScale > 0) {
+        this.py = carriedPlatform.y - PLAYER_H;
+      } else {
+        this.py = carriedPlatform.y + carriedPlatform.h;
+      }
+      // Re-clamp horizontal carry against any adjacent static solid wall
+      for (const wall of this.platforms) {
+        if (wall === carriedPlatform || wall.broken || !wall.active || wall.kind === 'fake_solid') continue;
+        if (wall.kind === 'invisible_block' && !wall.revealed) continue;
+        if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, wall.x, wall.y, wall.w, wall.h)) {
+          const overlapY = Math.min(this.py + PLAYER_H, wall.y + wall.h) - Math.max(this.py, wall.y);
+          if (overlapY > 6) {
+            if (carriedPlatform.vx > 0) this.px = wall.x - PLAYER_W;
+            else if (carriedPlatform.vx < 0) this.px = wall.x + wall.w;
           }
         }
       }
@@ -1602,7 +1929,11 @@ export class GameEngine {
           }
         } else {
           devilBrain.recordCheckpoint(true);
-          this.activeSpawn = { x: cp.x - PLAYER_W / 2, y: cp.y - PLAYER_H - 4 };
+          this.activeSpawn = {
+            x: clamp(cp.x - PLAYER_W / 2, 16, this.worldWidth - PLAYER_W - 16),
+            y: cp.y - PLAYER_H - 2,
+          };
+          this.lastSafeGroundedPos = { ...this.activeSpawn };
           this.checkpointActive = true;
           soundEngine.playCheckpoint(false);
           this.spawnShockwave(cp.x, cp.y - 26, '#22ff88', 52);
@@ -1613,9 +1944,13 @@ export class GameEngine {
       }
     }
 
-    // Update hazards in active chunks & check collisions
+    // Update hazards in active chunks & check collisions (DEVIL BRAIN X.3)
+    const pred = devilBrain.getPrediction();
+    const playerJumpRising = !this.onGround && this.pvy < -70;
+    const playerCxNow = this.px + PLAYER_W / 2;
+
     for (const h of this.hazards) {
-      if (!this.isChunkActive(h.chunkMin, h.chunkMax, minActiveChunk, maxActiveChunk)) continue;
+      if (!this.visibilityManager.isEntityInActiveWindow(h.chunkMin, h.chunkMax, visWindow)) continue;
 
       if (h.revealFlash > 0) {
         h.revealFlash = Math.max(0, h.revealFlash - dt);
@@ -1624,53 +1959,92 @@ export class GameEngine {
       const aiNode = devilBrain.getTrapNode(h.id);
       if (aiNode) {
         h.aiState = aiNode.state;
+        h.tacticMode = aiNode.tacticMode;
       }
-      const radiusBias = clamp(aiNode?.triggerRadiusBias ?? 0, -15, 18);
+      const radiusBias = clamp(aiNode?.triggerRadiusBias ?? 0, -14, 24);
       const aiSpeedMult = clamp(aiNode?.speedMultiplier ?? 1, 0.85, 1.25);
 
+      const trapCx = h.x + h.w / 2;
       const dist = Math.hypot(
-        this.px + PLAYER_W / 2 - (h.x + h.w / 2),
-        this.py + PLAYER_H / 2 - (h.y + h.h / 2)
+        playerCxNow - trapCx,
+        pcy - (h.y + h.h / 2)
       );
       const withinY =
         (h.triggerYMin === undefined || pcy >= h.triggerYMin) &&
         (h.triggerYMax === undefined || pcy <= h.triggerYMax);
+      const jumpLandingMatch =
+        Boolean(aiNode?.jumpReactive) &&
+        playerJumpRising &&
+        pred.predictedLandingX !== undefined &&
+        Math.abs(pred.predictedLandingX - trapCx) <= 84;
+      const coordinatedWake =
+        aiNode?.state === 'coordinating' && dist <= 165;
 
       if (h.kind === 'pop_spike' && !h.popped) {
         const hitX = h.triggerX !== undefined && this.px + PLAYER_W > h.triggerX;
-        const effectiveRadius = Math.max(48, (h.triggerRadius ?? 85) + radiusBias);
-        const hitDist = h.triggerX === undefined && dist <= effectiveRadius;
-        if (!h.activateOnTriggerId && withinY && (hitX || hitDist)) {
-          if (devilBrain.notifyTrapTriggered(h.id, this.elapsedTime)) {
+        const effectiveRadius = Math.max(
+          h.enableTracking ? 86 : 56,
+          (h.triggerRadius ?? 94) + radiusBias
+        );
+        const hitDist = h.triggerX === undefined && (dist <= effectiveRadius || jumpLandingMatch || coordinatedWake);
+        const wantsTrigger = (!h.activateOnTriggerId && withinY && (hitX || hitDist)) || (coordinatedWake && withinY);
+
+        if (wantsTrigger && !h.pendingDelayActive) {
+          const delaySec =
+            dist <= 44
+              ? 0
+              : aiNode?.tacticMode === 'delayed_ambush' || aiNode?.tacticMode === 'fake_harmless'
+                ? Math.min(0.32, aiNode.activationDelaySec)
+                : 0;
+          if (delaySec > 0.02) {
+            h.pendingDelayActive = true;
+            h.pendingDelayTimer = delaySec;
+            if (this.particles.length < 130) {
+              this.spawnParticles(trapCx, h.y + h.h, '#78716c', 2, 42, 'smoke');
+            }
+          } else {
+            h.pendingDelayTimer = 0;
+            h.pendingDelayActive = true;
+          }
+        }
+
+        if (h.pendingDelayActive) {
+          h.pendingDelayTimer -= dt;
+          if (h.pendingDelayTimer <= 0) {
+            h.pendingDelayActive = false;
+            devilBrain.notifyTrapTriggered(h.id, this.elapsedTime);
             h.popped = true;
             h.activated = true;
             h.hunterState = 'emerging';
             h.emergeTimer = 0;
+            h.attacked = false;
+            h.attackTimer = 0;
+            h.attackCooldown = 0;
+            h.facingDir = playerCxNow >= trapCx ? 1 : -1;
             h.revealFlash = 0.36;
             this.totalTrolls += 1;
-            this.surpriseTimer = 0.6;
-            this.addShake(6);
+            this.surpriseTimer = 0.55;
+            this.addShake(5);
             devilBrain.recordHazardCue(this.levelTime);
-            if (h.enableTracking) {
+            if (h.dir === 'up') {
               soundEngine.playHunterEmerge();
-              this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#78716c', 9, 135, 'debris');
-              this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#a8a29e', 7, 95, 'smoke');
+              this.spawnParticles(trapCx, h.y + h.h, '#78716c', 9, 125, 'debris');
+              this.spawnParticles(trapCx, h.y + h.h, '#a8a29e', 7, 88, 'smoke');
             } else {
               soundEngine.playHiddenSpikeErupt();
-              this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#a1a1aa', 6, 85, 'smoke');
+              this.spawnParticles(trapCx, h.y + h.h, '#a1a1aa', 6, 85, 'smoke');
             }
-            this.spawnShockwave(h.x + h.w / 2, h.y + h.h / 2, '#ff2e4c', 50);
-            this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#ff2e4c', 10, 140, 'spark');
-            this.spawnTag(h.x + h.w / 2, h.y - 14, h.enableTracking ? 'শিকারি ফাঁদ!' : 'সারপ্রাইজ!', '#ff2e4c');
+            this.spawnShockwave(trapCx, h.y + h.h / 2, '#ff2e4c', 46);
+            this.spawnTag(trapCx, h.y - 14, h.enableTracking ? 'শিকারি ফাঁদ!' : 'সারপ্রাইজ!', '#ff2e4c');
           }
         }
       }
 
       if (h.kind === 'pop_spike' && h.popped && h.popProgress < 1) {
-        h.popProgress = Math.min(1, h.popProgress + dt * (h.enableTracking ? 9.5 : 14));
+        h.popProgress = Math.min(1, h.popProgress + dt * (h.dir === 'up' ? 2.0 : 12));
       }
 
-      if (h.kind === 'pop_spike' && h.enableTracking) {
+      if (h.kind === 'pop_spike' && h.dir === 'up') {
         if (h.scrapeCooldown > 0) {
           h.scrapeCooldown = Math.max(0, h.scrapeCooldown - dt);
         }
@@ -1686,7 +2060,14 @@ export class GameEngine {
             popped: h.popped,
             popProgress: h.popProgress,
             emergeTimer: h.emergeTimer,
-            hunterType: h.hunterType ?? 'stalker',
+            hunterState: h.hunterState,
+            attacked: h.attacked,
+            attackTimer: h.attackTimer,
+            attackCooldown: h.attackCooldown,
+            attackDir: h.attackDir,
+            facingDir: h.facingDir,
+            runCycle: h.runCycle,
+            hunterType: h.hunterType ?? 'slow_hunter',
             minX: h.minX ?? h.origX,
             maxX: h.maxX ?? h.origX + h.w,
             trackSpeed: h.trackSpeed,
@@ -1694,8 +2075,9 @@ export class GameEngine {
             aiSpeedMult,
           },
           dt,
-          this.px + PLAYER_W / 2,
+          playerCxNow,
           this.pvx,
+          this.py + PLAYER_H,
           this.platforms,
           this.currentLevel.id
         );
@@ -1704,14 +2086,52 @@ export class GameEngine {
         h.vx = hunterRes.vx;
         h.emergeTimer = hunterRes.emergeTimer;
         h.hunterState = hunterRes.hunterState;
-        if (hunterRes.hunterState === 'hunting') {
+        h.attacked = hunterRes.attacked;
+        h.attackTimer = hunterRes.attackTimer;
+        h.attackCooldown = hunterRes.attackCooldown;
+        h.attackDir = hunterRes.attackDir;
+        h.facingDir = hunterRes.facingDir;
+        h.runCycle = hunterRes.runCycle;
+
+        if (hunterRes.didStartAttack) {
+          soundEngine.playHunterAttack();
+          h.revealFlash = 0.34;
+          h.aiState = 'executing';
+          this.spawnShockwave(h.x + h.w / 2, h.y + h.h / 2, '#fb923c', 36);
+          if (this.particles.length < 130) {
+            this.spawnParticles(h.x + h.w / 2, h.y + h.h / 2, '#ff2e4c', 7, 130, 'spark');
+          }
+        } else if (hunterRes.didCompleteAttack) {
+          // Keep trap active & re-armable after cooldown (never disable permanently!)
+          h.activated = true;
+          h.aiState = 'cooldown';
+          if (this.particles.length < 130) {
+            this.spawnParticles(h.x + h.w / 2, h.y + h.h - 4, '#78716c', 4, 55, 'smoke');
+          }
+          if (!this.avoidedTrapIds.has(h.id)) {
+            this.avoidedTrapIds.add(h.id);
+            devilBrain.recordTrapAvoided(h.id, h.kind, this.elapsedTime);
+          }
+        } else if (hunterRes.hunterState === 'hunting') {
           h.aiState = 'executing';
         }
-        if (hunterRes.emitDust && this.particles.length < 160) {
-          this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#78716c', 1, 48, 'smoke');
-          if (h.scrapeCooldown <= 0) {
+
+        if (hunterRes.emitDust && this.particles.length < 130) {
+          const dustX =
+            hunterRes.hunterState === 'emerging'
+              ? h.x + h.w / 2 + (Math.random() - 0.5) * h.w * 0.7
+              : h.vx >= 0
+                ? h.x + 2
+                : h.x + h.w - 2;
+          const kind = hunterRes.hunterState === 'emerging' && Math.random() < 0.45 ? 'debris' : 'smoke';
+          this.spawnParticles(dustX, h.y + h.h, '#78716c', 1, 44, kind);
+          if (
+            hunterRes.hunterState === 'hunting' &&
+            Math.abs(h.vx) > 14 &&
+            h.scrapeCooldown <= 0
+          ) {
             soundEngine.playHunterScrape();
-            h.scrapeCooldown = 0.24;
+            h.scrapeCooldown = 0.28;
           }
         }
       }
@@ -1719,9 +2139,25 @@ export class GameEngine {
       if (h.stealth && !h.activated) {
         const hitX = h.triggerX !== undefined && this.px + PLAYER_W > h.triggerX;
         const effectiveRadius = h.triggerRadius !== undefined ? Math.max(48, h.triggerRadius + radiusBias) : 0;
-        const hitDist = h.triggerRadius !== undefined && dist <= effectiveRadius;
-        if (!h.activateOnTriggerId && withinY && (hitX || hitDist)) {
-          if (devilBrain.notifyTrapTriggered(h.id, this.elapsedTime)) {
+        const hitDist = h.triggerRadius !== undefined && (dist <= effectiveRadius || jumpLandingMatch || coordinatedWake);
+        const wantsStealth = (!h.activateOnTriggerId && withinY && (hitX || hitDist)) || (coordinatedWake && withinY);
+
+        if (wantsStealth && !h.pendingDelayActive) {
+          const delaySec =
+            dist <= 40
+              ? 0
+              : aiNode?.tacticMode === 'delayed_ambush' || aiNode?.tacticMode === 'fake_harmless'
+                ? Math.min(0.28, aiNode.activationDelaySec)
+                : 0;
+          h.pendingDelayTimer = delaySec;
+          h.pendingDelayActive = true;
+        }
+
+        if (h.pendingDelayActive) {
+          h.pendingDelayTimer -= dt;
+          if (h.pendingDelayTimer <= 0) {
+            h.pendingDelayActive = false;
+            devilBrain.notifyTrapTriggered(h.id, this.elapsedTime);
             h.activated = true;
             h.revealFlash = 0.4;
             if (h.kind === 'falling_spike') {
@@ -1732,9 +2168,9 @@ export class GameEngine {
             this.addShake(6);
             devilBrain.recordHazardCue(this.levelTime);
             soundEngine.playHiddenSpikeErupt();
-            this.spawnShockwave(h.x + h.w / 2, h.y + h.h / 2, '#ff2e4c', 52);
-            this.spawnParticles(h.x + h.w / 2, h.y + h.h / 2, '#ff2e4c', 12, 155, 'spark');
-            this.spawnTag(h.x + h.w / 2, h.y - 14, 'হঠাৎ ফাঁদ!', '#ff2e4c');
+            this.spawnShockwave(trapCx, h.y + h.h / 2, '#ff2e4c', 52);
+            this.spawnParticles(trapCx, h.y + h.h / 2, '#ff2e4c', 12, 155, 'spark');
+            this.spawnTag(trapCx, h.y - 14, 'হঠাৎ ফাঁদ!', '#ff2e4c');
           }
         }
       }
@@ -1757,14 +2193,21 @@ export class GameEngine {
       }
 
       if (h.kind === 'falling_spike') {
-        if (!h.falling && h.triggerX !== undefined && !h.activateOnTriggerId && withinY && this.px + PLAYER_W > h.triggerX) {
+        const fallJumpTrig =
+          jumpLandingMatch && pred.predictedLandingX !== undefined && Math.abs(pred.predictedLandingX - trapCx) <= 58;
+        if (
+          !h.falling &&
+          !h.activateOnTriggerId &&
+          withinY &&
+          ((h.triggerX !== undefined && this.px + PLAYER_W > h.triggerX) || fallJumpTrig)
+        ) {
           devilBrain.notifyTrapTriggered(h.id, this.elapsedTime);
           devilBrain.recordHazardCue(this.levelTime);
           h.falling = true;
           h.activated = true;
           h.revealFlash = 0.35;
           soundEngine.playTrapActivate();
-          this.spawnParticles(h.x + h.w / 2, h.y + h.h / 2, '#ff2e4c', 8, 110, 'spark');
+          this.spawnParticles(trapCx, h.y + h.h / 2, '#ff2e4c', 8, 110, 'spark');
         }
         if (h.falling) {
           h.fallVy += 1050 * dt;
@@ -1775,12 +2218,15 @@ export class GameEngine {
       if (h.kind === 'fake_spike') {
         if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, h.x, h.y, h.w, h.h) && !this.triggeredZoneIds.has(h.id)) {
           this.triggeredZoneIds.add(h.id);
-          this.spawnTag(h.x + h.w / 2, h.y - 14, 'নকল কাঁটা! নিরাপদ!', '#22ff88');
+          this.spawnTag(trapCx, h.y - 14, 'নকল কাঁটা! নিরাপদ!', '#22ff88');
         }
         continue;
       }
 
-      if (h.kind === 'pop_spike' && h.popProgress < 0.35) {
+      if (
+        h.kind === 'pop_spike' &&
+        (!h.popped || (h.dir === 'up' ? h.popProgress < 0.9 : h.popProgress < 0.45))
+      ) {
         continue;
       }
 
@@ -1868,33 +2314,139 @@ export class GameEngine {
           return;
         }
 
+        if (this.victoryPoseActive || this.frozenForDeath) return;
+
+        const clearTimeSec = Math.max(0.1, Number(this.levelTime.toFixed(2)));
+        const cx = this.px + PLAYER_W / 2;
+        const cy = this.py + PLAYER_H / 2;
+        const encounteredTraps = this.collectEncounteredTrapTypes();
+
         if (this.currentLevel.id === 20 && this.isPhase2) {
-          devilBrain.finalizeRound(true, this.levelTime, this.deathsThisLevel);
+          devilBrain.finalizeRound(true, clearTimeSec, this.deathsThisLevel);
           devilEvolution.markLevelCompleted(20);
+          this.victoryStyle = 'legendary_victory';
+          const meta = VICTORY_STYLE_META[this.victoryStyle];
           soundEngine.playFinalVictory();
+          soundEngine.playVictorySequence('legendary_victory');
           this.victoryPoseActive = true;
-          this.victoryPoseTimer = 0.55;
-          this.pendingWinData = { levelId: 20, roast: '', isFinal: true };
-          this.spawnShockwave(this.px + PLAYER_W / 2, this.py + PLAYER_H / 2, '#22ff88', 75);
-          this.spawnParticles(this.px + PLAYER_W / 2, this.py + PLAYER_H / 2, '#22ff88', 22, 190, 'spark');
+          this.victoryPoseTimer = 0.95;
+          this.victoryElapsed = 0;
+          this.victoryFlashAlpha = 0.42;
+          this.victoryFocusX = cx;
+          this.victoryFocusY = cy;
+          this.targetZoom = meta.cameraZoom;
+          this.addShake(Math.min(4.5, this.screenShakeEnabled ? 4.2 : 0));
+          this.pendingWinData = {
+            levelId: 20,
+            roast: '',
+            isFinal: true,
+            timeTakenSec: clearTimeSec,
+            deathsThisLevel: this.deathsThisLevel,
+            secretsFound: this.secretsFound,
+            trapTypesEncountered: encounteredTraps,
+            victoryStyle: 'legendary_victory',
+            reactionMood: 'victory',
+          };
+          this.spawnShockwave(cx, cy, meta.primaryGold, 88);
+          this.spawnShockwave(cx, cy, meta.crimsonAccent, 60);
+          this.spawnParticles(cx, cy, meta.primaryGold, 16, 220, 'star');
+          this.spawnParticles(cx, cy, meta.crimsonAccent, 16, 205, 'confetti');
+          this.spawnParticles(cx, cy, meta.emeraldAccent, 12, 185, 'confetti');
         } else {
-          devilBrain.finalizeRound(true, this.levelTime, this.deathsThisLevel);
+          devilBrain.finalizeRound(true, clearTimeSec, this.deathsThisLevel);
           devilEvolution.markLevelCompleted(this.currentLevel.id);
-          soundEngine.playLevelClear();
-          const roast = trollDeck.getLevelClearRoast(this.playerName);
+
+          const chosenStyle = victoryManager.selectVictoryAnimationStyle({
+            levelId: this.currentLevel.id,
+            deathsThisLevel: this.deathsThisLevel,
+            timeTakenSec: clearTimeSec,
+          });
+          const meta = VICTORY_STYLE_META[chosenStyle];
+
+          this.victoryStyle = chosenStyle;
+          soundEngine.playVictorySequence(chosenStyle);
           this.victoryPoseActive = true;
-          this.victoryPoseTimer = 0.55;
-          this.pendingWinData = { levelId: this.currentLevel.id, roast, isFinal: false };
-          this.spawnShockwave(this.px + PLAYER_W / 2, this.py + PLAYER_H / 2, '#22ff88', 65);
-          this.spawnParticles(this.px + PLAYER_W / 2, this.py + PLAYER_H / 2, '#22ff88', 18, 170, 'spark');
+          this.victoryPoseTimer = 0.88;
+          this.victoryElapsed = 0;
+          this.victoryFlashAlpha = chosenStyle === 'cinematic_light' ? 0.45 : 0.34;
+          this.victoryFocusX = cx;
+          this.victoryFocusY = cy;
+          this.targetZoom = meta.cameraZoom;
+          this.addShake(Math.min(4.5, this.screenShakeEnabled ? 3.8 : 0));
+          this.pendingWinData = {
+            levelId: this.currentLevel.id,
+            roast: '',
+            isFinal: false,
+            timeTakenSec: clearTimeSec,
+            deathsThisLevel: this.deathsThisLevel,
+            secretsFound: this.secretsFound,
+            trapTypesEncountered: encounteredTraps,
+            victoryStyle: chosenStyle,
+            reactionMood: 'mischievous',
+          };
+          this.spawnShockwave(cx, cy, meta.primaryGold, 76);
+          this.spawnShockwave(cx, cy, meta.crimsonAccent, 52);
+          this.spawnParticles(cx, cy, meta.primaryGold, 14, 210, 'star');
+          this.spawnParticles(cx, cy, meta.crimsonAccent, 14, 195, 'confetti');
+          this.spawnParticles(cx, cy, meta.emeraldAccent, 10, 175, 'confetti');
         }
         return;
       }
     }
 
+    // Run World Integrity Monitor check on active viewport terrain (recovers missing essential platforms without resetting level)
+    this.integrityMonitor.verifyActiveViewportPlatforms({
+      elapsedSec: this.elapsedTime,
+      camX: this.camX,
+      camY: this.camY,
+      viewportWidth: VIEWPORT_WIDTH,
+      viewportHeight: VIEWPORT_HEIGHT,
+      playerX: this.px,
+      playerY: this.py,
+      runtimePlatforms: this.platforms,
+      authoritativeSource: this.authoritativePlatforms,
+      createRuntimePlatform: this.buildRuntimePlatform,
+    });
+
     if (this.elapsedTime - this.lastHudPush > 0.12) {
       this.pushHud(false);
     }
+  }
+
+  private collectEncounteredTrapTypes(): string[] {
+    const found = new Set<string>();
+    for (const h of this.hazards) {
+      const engaged =
+        h.activated ||
+        h.popped ||
+        h.attacked ||
+        h.hunterState === 'hunting' ||
+        h.hunterState === 'attacking' ||
+        this.avoidedTrapIds.has(h.id);
+      if (!engaged && h.stealth) continue;
+      if (h.kind === 'pop_spike') {
+        found.add(h.enableTracking ? 'মাটির নিচের শিকারি ফাঁদ' : 'অদৃশ্য পপ-স্পাইক');
+      } else if (h.kind === 'moving_spike') {
+        found.add('চলন্ত কাঁটা');
+      } else if (h.kind === 'falling_spike') {
+        found.add('ছাদ থেকে পড়া ফাঁদ');
+      } else if (h.kind === 'boss_sweeper') {
+        found.add('বস সুইপার ফাঁদ');
+      } else if (h.kind === 'fake_spike') {
+        found.add('ধোঁকাবাজ কাঁটা');
+      } else {
+        found.add('ধারালো কাঁটা ফাঁদ');
+      }
+    }
+    for (const p of this.platforms) {
+      if (p.crumbling || p.broken || p.kind === 'crumble') found.add('ভেঙে পড়া প্ল্যাটফর্ম');
+      if (p.kind === 'invisible_block' && p.revealed) found.add('অদৃশ্য দেয়াল ফাঁদ');
+      if (p.kind === 'moving' || p.kind === 'rotating') found.add('চলন্ত ও ঘূর্ণায়মান প্ল্যাটফর্ম');
+      if (p.kind === 'falling_trap') found.add('পড়ে যাওয়া প্ল্যাটফর্ম');
+      if (p.kind === 'teleport') found.add('টেলিপোর্ট প্ল্যাটফর্ম');
+      if (p.kind === 'fake_solid') found.add('ভুয়া প্ল্যাটফর্ম');
+    }
+    return Array.from(found).slice(0, 8);
   }
 
   private activateTrapGroup(triggerId: string): void {
@@ -1944,31 +2496,40 @@ export class GameEngine {
     for (const h of this.hazards) {
       if (h.activateOnTriggerId !== triggerId) continue;
       if (h.kind === 'pop_spike' && !h.popped) {
+        h.pendingDelayActive = false;
+        h.pendingDelayTimer = 0;
         h.popped = true;
         h.activated = true;
         h.hunterState = 'emerging';
         h.emergeTimer = 0;
+        h.attacked = false;
+        h.attackTimer = 0;
+        h.attackCooldown = 0;
+        h.facingDir = this.px + PLAYER_W / 2 >= h.x + h.w / 2 ? 1 : -1;
         h.revealFlash = 0.38;
+        devilBrain.notifyTrapTriggered(h.id, this.elapsedTime);
         this.totalTrolls += 1;
-        this.surpriseTimer = 0.6;
-        this.addShake(6);
-        if (h.enableTracking) {
+        this.surpriseTimer = 0.55;
+        this.addShake(5);
+        if (h.dir === 'up') {
           soundEngine.playHunterEmerge();
-          this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#78716c', 9, 135, 'debris');
-          this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#a8a29e', 7, 95, 'smoke');
+          this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#78716c', 9, 125, 'debris');
+          this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#a8a29e', 7, 88, 'smoke');
         } else {
           soundEngine.playHiddenSpikeErupt();
           this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#a1a1aa', 6, 90, 'smoke');
         }
-        this.spawnShockwave(h.x + h.w / 2, h.y + h.h / 2, '#ff2e4c', 52);
-        this.spawnParticles(h.x + h.w / 2, h.y + h.h, '#ff2e4c', 12, 145, 'spark');
+        this.spawnShockwave(h.x + h.w / 2, h.y + h.h / 2, '#ff2e4c', 48);
         this.spawnTag(h.x + h.w / 2, h.y - 14, h.enableTracking ? 'শিকারি ফাঁদ!' : 'সারপ্রাইজ!', '#ff2e4c');
-      } else if (!h.activated) {
+      } else if (h.kind !== 'pop_spike' && !h.activated) {
+        h.pendingDelayActive = false;
+        h.pendingDelayTimer = 0;
         h.activated = true;
         h.revealFlash = 0.4;
         if (h.kind === 'falling_spike') {
           h.falling = true;
         }
+        devilBrain.notifyTrapTriggered(h.id, this.elapsedTime);
         this.totalTrolls += 1;
         this.surpriseTimer = 0.55;
         this.addShake(6);
@@ -2001,6 +2562,43 @@ export class GameEngine {
     return {
       ...devilBrain.getDebugSnapshot(),
       evolution: devilEvolution.getDebugSummary(),
+    };
+  }
+
+  getWorldDiagnostics(): {
+    levelId: number;
+    platformCount: number;
+    hazardCount: number;
+    visiblePlatformCount: number;
+    visibilityWindow: WorldVisibilityWindow;
+    integrityEvents: WorldIntegrityEvent[];
+    particlePoolSize: number;
+    playerPos: { x: number; y: number };
+    cameraPos: { x: number; y: number };
+  } {
+    let visibleCount = 0;
+    for (const p of this.platforms) {
+      if (p.broken || !p.active) continue;
+      if (p.kind === 'invisible_block' && !p.revealed) continue;
+      if (
+        p.x + p.w >= this.camX - 180 &&
+        p.x <= this.camX + VIEWPORT_WIDTH + 180 &&
+        p.y + p.h >= this.camY - 180 &&
+        p.y <= this.camY + VIEWPORT_HEIGHT + 180
+      ) {
+        visibleCount += 1;
+      }
+    }
+    return {
+      levelId: this.currentLevel.id,
+      platformCount: this.platforms.length,
+      hazardCount: this.hazards.length,
+      visiblePlatformCount: visibleCount,
+      visibilityWindow: this.visibilityManager.getLastWindow(),
+      integrityEvents: this.integrityMonitor.getEvents(),
+      particlePoolSize: this.particles.length,
+      playerPos: { x: Math.round(this.px), y: Math.round(this.py) },
+      cameraPos: { x: Math.round(this.camX), y: Math.round(this.camY) },
     };
   }
 
@@ -2088,6 +2686,16 @@ export class GameEngine {
       levelTransitionAlpha: this.levelTransitionAlpha,
       envWindX: this.envWindX,
       envEventTint: this.envEventTint,
+      victoryFx: this.victoryPoseActive
+        ? {
+            active: true,
+            style: this.victoryStyle,
+            timer: this.victoryElapsed,
+            flashAlpha: this.victoryFlashAlpha,
+            focusX: this.victoryFocusX,
+            focusY: this.victoryFocusY,
+          }
+        : undefined,
       player: {
         x: this.px,
         y: this.py,
@@ -2108,6 +2716,8 @@ export class GameEngine {
         trail: this.trail,
         isSurprised: this.surpriseTimer > 0 || (!this.onGround && Math.abs(this.pvy) > 480),
         animState: this.computeAnimState(),
+        victoryStyle: this.victoryPoseActive ? this.victoryStyle : undefined,
+        victoryTime: this.victoryPoseActive ? this.victoryElapsed : undefined,
       },
       platforms: this.platforms,
       hazards: this.hazards,

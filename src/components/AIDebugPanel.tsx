@@ -48,14 +48,14 @@ export function AIDebugPanel({ snapshot, onResetMemory, onClose }: AIDebugPanelP
 
   return (
     <aside
-      aria-label="Devil Brain X.2 AI Debug Panel"
+      aria-label="Devil Brain X.3 AI Debug Panel"
       className="fixed bottom-3 right-3 z-50 w-[355px] max-w-[94vw] rounded-xl bg-[#090914]/94 border border-purple-500/45 shadow-[0_12px_40px_rgba(0,0,0,0.85)] text-xs text-zinc-200 font-mono-tabular pointer-events-auto"
     >
       <div className="flex items-center justify-between px-3 py-2 border-b border-white/10 bg-[#120e22]/90 rounded-t-xl">
         <div className="flex items-center gap-2 min-w-0">
           <Brain className="w-4 h-4 text-[#a855f7] shrink-0" />
           <span className="font-bold text-[11px] tracking-wide text-purple-200 truncate">
-            DEVIL BRAIN X.2 (DEV)
+            DEVIL BRAIN X.3 {snapshot.attemptCombinationId ? `· ${snapshot.attemptCombinationId}` : ''}
           </span>
         </div>
         <div className="flex items-center gap-1 shrink-0">

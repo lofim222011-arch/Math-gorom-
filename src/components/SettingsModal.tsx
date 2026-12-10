@@ -431,14 +431,14 @@ export function SettingsModal({
                       voiceStatus.bnPlaybackVerified ? (
                         <span className="inline-flex items-center gap-1 text-[#22ff88]">
                           <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>বাংলা পুরুষ ভয়েস যাচাইকৃত (bn-BD অডিও সক্রিয়)</span>
+                          <span>AI বাংলা পুরুষ ভয়েস যাচাইকৃত (bn-BD অডিও সক্রিয়)</span>
                         </span>
                       ) : (
                         <span className="inline-flex items-center gap-1 text-amber-300">
                           <AlertTriangle className="w-3.5 h-3.5" />
                           <span>
                             {voiceStatus.bundledBnReady
-                              ? 'অফলাইন বাংলা পুরুষ ভয়েস প্রস্তুত — ভয়েস টেস্ট চাপুন'
+                              ? 'AI বাংলা পুরুষ ভয়েস প্রস্তুত — ভয়েস টেস্ট চাপুন'
                               : 'বাংলা ভয়েস এখনো যাচাই হয়নি — টেস্ট চাপুন'}
                           </span>
                         </span>
@@ -470,7 +470,7 @@ export function SettingsModal({
                 {!voiceStatus.deviceTtsBnInstalled && (
                   <div className="rounded-lg bg-amber-500/10 border border-amber-400/25 px-2.5 py-2 flex flex-col gap-1.5">
                     <p className="text-[11px] leading-relaxed text-amber-200/90">
-                      ডিভাইসের সিস্টেম TTS-এ বাংলা প্যাক না থাকলেও গেমের বিল্ট-ইন আসল বাংলা (bn-BD) ভয়েস প্লে হবে। সিস্টেম বাংলা TTS চাইলে Google ভয়েস প্যাক ইনস্টল করুন:
+                      সিস্টেম TTS-এ বাংলা প্যাক না থাকলেও গেমের AI বাংলা (bn-BD) পুরুষ ভয়েস প্লে হবে। অফলাইন ব্যাকআপ হিসেবে Google বাংলা TTS ইনস্টল রাখতে পারেন:
                     </p>
                     <a
                       href="https://play.google.com/store/apps/details?id=com.google.android.tts"
@@ -499,12 +499,12 @@ export function SettingsModal({
             </div>
           </div>
 
-          {/* Audio & Shake Toggles */}
+          {/* Audio & Shake Toggles + Separate SFX & Music Volume Controls */}
           <div className="flex flex-col gap-2.5">
-            <span className="text-xs font-bold text-zinc-300">অডিও ও ফিডব্যাক</span>
+            <span className="text-xs font-bold text-zinc-300">অডিও, ভলিউম ও ফিডব্যাক</span>
             {[
               { key: 'sfxEnabled' as const, label: 'সাউন্ড এফেক্ট (SFX)' },
-              { key: 'musicEnabled' as const, label: 'সাসপেন্স ব্যাকগ্রাউন্ড মিউজিক' },
+              { key: 'musicEnabled' as const, label: 'সিনেমাটিক ও ব্যাকগ্রাউন্ড মিউজিক' },
               { key: 'screenShake' as const, label: 'সিনেমাটিক স্ক্রিন শেক' },
               { key: 'hapticsEnabled' as const, label: 'হ্যাপটিক ভাইব্রেশন (মোবাইল)' },
             ].map((item) => {
@@ -529,6 +529,54 @@ export function SettingsModal({
                 </div>
               );
             })}
+
+            {/* Separate SFX Volume */}
+            <div className="flex items-center justify-between gap-4 px-3 py-2.5 rounded-xl glass-subcard border border-white/10">
+              <span className="text-xs font-medium text-zinc-200">সাউন্ড এফেক্ট ভলিউম (SFX)</span>
+              <div className="flex items-center gap-3">
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={settings.sfxVolume}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      ...settings,
+                      sfxVolume: Number(e.target.value),
+                    })
+                  }
+                  className="w-28 accent-[#ff2e4c] cursor-pointer"
+                />
+                <span className="font-mono-tabular text-xs font-bold text-[#ff8fa3] w-10 text-right">
+                  {Math.round(settings.sfxVolume * 100)}%
+                </span>
+              </div>
+            </div>
+
+            {/* Separate Music Volume */}
+            <div className="flex items-center justify-between gap-4 px-3 py-2.5 rounded-xl glass-subcard border border-white/10">
+              <span className="text-xs font-medium text-zinc-200">মিউজিক ভলিউম (Music)</span>
+              <div className="flex items-center gap-3">
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={settings.musicVolume}
+                  onChange={(e) =>
+                    onUpdateSettings({
+                      ...settings,
+                      musicVolume: Number(e.target.value),
+                    })
+                  }
+                  className="w-28 accent-[#22ff88] cursor-pointer"
+                />
+                <span className="font-mono-tabular text-xs font-bold text-[#22ff88] w-10 text-right">
+                  {Math.round(settings.musicVolume * 100)}%
+                </span>
+              </div>
+            </div>
           </div>
 
           {/* Touch Controls Mode & Opacity */}

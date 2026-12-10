@@ -14,6 +14,16 @@ export type GameScreen =
 export type TouchControlMode = 'auto' | 'on' | 'off';
 export type VoiceLanguageMode = 'auto' | 'bn' | 'en';
 
+export type VictoryAnimationStyle =
+  | 'golden_celebration'
+  | 'cinematic_light'
+  | 'funny_troll'
+  | 'character_dance'
+  | 'surprise_victory'
+  | 'legendary_victory';
+
+export type VictoryCharacterReaction = 'surprised' | 'mischievous' | 'excited' | 'victory';
+
 export type GraphicsPreset = 'low' | 'medium' | 'high' | 'ultra';
 export type DetailLevel = 'low' | 'medium' | 'high';
 export type ShadowQuality = 'off' | 'soft' | 'full';
@@ -30,7 +40,9 @@ export interface GraphicsSettings {
 
 export interface GameSettings {
   sfxEnabled: boolean;
+  sfxVolume: number; // 0..1
   musicEnabled: boolean;
+  musicVolume: number; // 0..1
   voiceEnabled: boolean;
   voiceLanguage: VoiceLanguageMode;
   voiceVolume: number; // 0..1
@@ -45,10 +57,30 @@ export interface PlayerProgress {
   unlockedLevel: number; // 1..Infinity
   completedLevels: number[];
   bestDeathsPerLevel: Record<number, number>;
+  bestTimePerLevel?: Record<number, number>;
   totalDeaths: number;
   totalTrollsTriggered: number;
   bestRunDeaths: number | null;
   unlockedChallenges?: string[];
+}
+
+export interface VictoryClearPayload {
+  levelId: number;
+  levelTitle?: string;
+  worldNameBn?: string;
+  difficultyNameBn?: string;
+  roast: string;
+  timeTakenSec: number;
+  deathsThisLevel: number;
+  attemptsCount?: number;
+  secretsFound: number;
+  trapTypesEncountered?: string[];
+  victoryStyle: VictoryAnimationStyle;
+  reactionMood: VictoryCharacterReaction;
+  isNewBestTime: boolean;
+  previousBestTimeSec: number | null;
+  bestDeaths: number;
+  isZeroDeath: boolean;
 }
 
 export type WorldThemeId =
@@ -108,6 +140,15 @@ export type TrapBrainState =
   | 'executing'
   | 'coordinating'
   | 'cooldown';
+
+export type TrapTacticMode =
+  | 'approach'
+  | 'delayed_ambush'
+  | 'jump_reactive'
+  | 'route_trap'
+  | 'coordinated_relay'
+  | 'fake_harmless'
+  | 'adaptive_shift';
 
 export type PlayerPlaystyleClass =
   | 'sprinter'
@@ -272,12 +313,17 @@ export interface PredictionSummary {
   nextAction: PredictedNextAction;
   predictedX: number;
   confidence: number; // 0..1
+  predictedLandingX?: number;
+  jumpPhase?: 'grounded' | 'rising' | 'falling';
+  preferredRoute?: 'upper' | 'mid' | 'lower';
+  movingDirection?: -1 | 0 | 1;
 }
 
 export interface AIDebugSnapshot {
   activeTrapPersonality: string;
   activeTrapState: string;
   activeBehaviourBranch?: string;
+  attemptCombinationId?: string;
   intelligenceStage: IntelligenceStage;
   intelligenceStageLabel: string;
   playerClassification: string;
@@ -363,7 +409,10 @@ export type UndergroundHunterState =
   | 'underground_idle'
   | 'emerging'
   | 'hunting'
-  | 'boundary_hold';
+  | 'boundary_hold'
+  | 'attacking'
+  | 'cooldown'
+  | 'exhausted';
 
 export interface HazardDef {
   id: string;

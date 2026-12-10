@@ -1,3 +1,5 @@
+import type { VictoryAnimationStyle } from './types';
+
 export type CharacterAnimState =
   | 'idle'
   | 'walk'
@@ -55,6 +57,9 @@ export interface MascotRenderParams {
   isSurprised?: boolean;
   landingImpact?: number; // 0..1 landing squash factor
   mouthOpen?: number; // 0..1 Home Screen speech lip-sync factor
+  isListening?: boolean; // Ear double-tap microphone active state
+  victoryStyle?: VictoryAnimationStyle;
+  victoryTime?: number;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -100,6 +105,9 @@ export function drawMascotCharacter(
     isSurprised = false,
     landingImpact = 0,
     mouthOpen = 0,
+    isListening = false,
+    victoryStyle,
+    victoryTime = 0,
   } = p;
 
   const pulse = clamp(energyPulse, 0, 1);
@@ -173,16 +181,32 @@ export function drawMascotCharacter(
     return;
   }
 
+  const isGoldenVictory =
+    animState === 'victory' &&
+    (victoryStyle === 'golden_celebration' || victoryStyle === 'legendary_victory');
+  const isCrimsonVictory =
+    animState === 'victory' &&
+    (victoryStyle === 'royal_crimson' || victoryStyle === 'funny_troll');
   const primaryGlow = controlsReversed
     ? '#a855f7'
-    : animState === 'victory'
-      ? '#22ff88'
+    : animState === 'victory' || animState === 'troll_react'
+      ? isGoldenVictory
+        ? '#facc15'
+        : isCrimsonVictory
+          ? '#ff2e4c'
+          : victoryStyle === 'perfect_celebration'
+            ? '#22ff88'
+            : '#22ff88'
       : '#ff2e4c';
 
   const rimColor = controlsReversed
     ? '#e879f9'
-    : animState === 'victory'
-      ? '#86efac'
+    : animState === 'victory' || animState === 'troll_react'
+      ? isGoldenVictory
+        ? '#fef08a'
+        : isCrimsonVictory
+          ? '#fda4af'
+          : '#a7f3d0'
       : pulse > 0.2
         ? '#fca5a5'
         : '#e4e4e7';
@@ -252,14 +276,18 @@ export function drawMascotCharacter(
     const auraRadius = 24 + pulse * 10;
     const aura = ctx.createRadialGradient(0, -17, 2, 0, -17, auraRadius);
     const auraAlpha =
-      (controlsReversed ? 0.26 : animState === 'victory' ? 0.25 : 0.21) + pulse * 0.22;
+      (controlsReversed ? 0.26 : animState === 'victory' ? 0.28 : 0.21) + pulse * 0.22;
     aura.addColorStop(
       0,
       controlsReversed
         ? `rgba(168, 85, 247, ${auraAlpha})`
-        : animState === 'victory'
-          ? `rgba(34, 255, 136, ${auraAlpha})`
-          : `rgba(255, 46, 76, ${auraAlpha})`
+        : isGoldenVictory
+          ? `rgba(250, 204, 21, ${auraAlpha})`
+          : isCrimsonVictory
+            ? `rgba(255, 46, 76, ${auraAlpha})`
+            : animState === 'victory'
+              ? `rgba(34, 255, 136, ${auraAlpha})`
+              : `rgba(255, 46, 76, ${auraAlpha})`
     );
     aura.addColorStop(1, 'rgba(0,0,0,0)');
     ctx.fillStyle = aura;
@@ -385,23 +413,116 @@ export function drawMascotCharacter(
     torsoSquashX = 1.06;
     torsoSquashY = 0.94;
   } else if (animState === 'victory') {
-    const jumpWave = Math.abs(Math.sin(time * 6.8));
-    bobY = jumpWave * -4.2;
-    torsoSquashX = 1 - jumpWave * 0.04;
-    torsoSquashY = 1 + jumpWave * 0.05;
-    leftArmAngle = -2.05 - Math.sin(time * 10) * 0.16;
-    rightArmAngle = 2.05 + Math.sin(time * 10) * 0.16;
-    leftElbowBend = -0.28;
-    rightElbowBend = 0.28;
+    const vStyle = victoryStyle ?? 'golden_celebration';
+    const vt = victoryTime > 0 ? victoryTime : time;
+    if (vStyle === 'character_dance') {
+      // Rhythmic funny victory dance + alternating shoulder, knee & hip groove
+      const beat = vt * 8.2;
+      const bounce = Math.abs(Math.sin(beat));
+      bobY = -bounce * 5.6;
+      torsoPitch = Math.sin(beat * 0.5) * 0.16;
+      torsoSquashX = 1 - bounce * 0.06;
+      torsoSquashY = 1 + bounce * 0.07;
+      leftLegAngle = Math.sin(beat) * 0.38;
+      rightLegAngle = -Math.sin(beat) * 0.38;
+      leftKneeBend = Math.max(0, -Math.cos(beat)) * 0.44;
+      rightKneeBend = Math.max(0, Math.cos(beat)) * 0.44;
+      leftArmAngle = -1.65 + Math.sin(beat) * 0.72;
+      rightArmAngle = 1.65 + Math.sin(beat) * 0.72;
+      leftElbowBend = -0.35 + Math.cos(beat) * 0.28;
+      rightElbowBend = 0.35 - Math.cos(beat) * 0.28;
+      headPitch = Math.sin(beat) * 0.16;
+    } else if (vStyle === 'surprise_victory' && vt < 0.65) {
+      // Startled surprise double-take hop before playful cheer
+      const pop = Math.sin(Math.min(1, vt / 0.55) * Math.PI);
+      bobY = -pop * 7.8;
+      torsoSquashX = 0.91;
+      torsoSquashY = 1.1;
+      leftArmAngle = -1.58;
+      rightArmAngle = 1.58;
+      headPitch = -facing * 0.14;
+    } else if (vStyle === 'funny_troll') {
+      // Playful laughing & teasing hip-cocked celebratory chuckle
+      const chuckle = Math.sin(vt * 13.5);
+      bobY = Math.abs(Math.sin(vt * 5.5)) * -3.6 + chuckle * 0.65;
+      torsoPitch = -facing * (0.08 + chuckle * 0.03);
+      leftArmAngle = facing * 0.6;
+      leftElbowBend = -facing * 1.1;
+      rightArmAngle = -facing * (1.88 + Math.sin(vt * 8.5) * 0.34);
+      rightElbowBend = facing * 0.42;
+      headPitch = -facing * 0.12 + chuckle * 0.09;
+    } else if (vStyle === 'royal_crimson') {
+      // Confident Royal Crimson power pose + commanding hero salute
+      const poise = Math.sin(vt * 4.2);
+      bobY = -3.4 + poise * 1.4;
+      torsoPitch = facing * 0.05;
+      torsoSquashX = 1.03;
+      torsoSquashY = 0.98;
+      leftLegAngle = 0.16;
+      rightLegAngle = -0.2;
+      leftArmAngle = -facing * 0.5;
+      leftElbowBend = facing * 0.85;
+      rightArmAngle = -facing * (2.2 + Math.sin(vt * 6) * 0.12);
+      rightElbowBend = -facing * 0.32;
+      headPitch = -facing * 0.05;
+    } else if (vStyle === 'perfect_celebration') {
+      // High-energy excited jumping celebration for Zero-Death perfection
+      const hopPhase = vt * 7.8;
+      const airJump = Math.pow(Math.max(0, Math.sin(hopPhase)), 0.75);
+      bobY = -airJump * 8.4;
+      torsoSquashX = 1 - airJump * 0.08;
+      torsoSquashY = 1 + airJump * 0.09;
+      leftLegAngle = airJump * 0.34;
+      rightLegAngle = -airJump * 0.38;
+      leftKneeBend = airJump * 0.42;
+      rightKneeBend = airJump * 0.42;
+      leftArmAngle = -2.35 - Math.sin(vt * 11) * 0.22;
+      rightArmAngle = 2.35 + Math.sin(vt * 11) * 0.22;
+      leftElbowBend = -0.2;
+      rightElbowBend = 0.2;
+      headPitch = -facing * 0.08;
+    } else if (vStyle === 'legendary_victory') {
+      // Royal levitating golden triumph + heroic double fist pump
+      const floatWave = Math.sin(vt * 4.8);
+      bobY = -6.0 + floatWave * 2.4;
+      torsoSquashX = 0.96;
+      torsoSquashY = 1.04;
+      leftLegAngle = 0.15;
+      rightLegAngle = -0.19;
+      leftArmAngle = -2.3 - Math.sin(vt * 7) * 0.16;
+      rightArmAngle = 2.3 + Math.sin(vt * 7) * 0.16;
+      leftElbowBend = -0.22;
+      rightElbowBend = 0.22;
+      headPitch = -facing * 0.06;
+    } else {
+      // Confident Golden Celebration / Cinematic Light jump cheer
+      const jumpWave = Math.abs(Math.sin(vt * 6.8));
+      bobY = jumpWave * -5.8;
+      torsoSquashX = 1 - jumpWave * 0.05;
+      torsoSquashY = 1 + jumpWave * 0.06;
+      leftLegAngle = jumpWave * 0.26;
+      rightLegAngle = -jumpWave * 0.26;
+      leftArmAngle = -2.15 - Math.sin(vt * 10) * 0.2;
+      rightArmAngle = 2.15 + Math.sin(vt * 10) * 0.2;
+      leftElbowBend = -0.26;
+      rightElbowBend = 0.26;
+    }
   } else if (animState === 'troll_react') {
     const tNorm = clamp(reactTimer / 0.95, 0, 1);
-    const bounce = Math.sin(tNorm * Math.PI * 2) * 3.2;
-    bobY = -Math.abs(bounce);
-    torsoPitch = Math.sin(tNorm * Math.PI * 2) * 0.08;
-    leftArmAngle = -0.75;
-    rightArmAngle = -facing * (1.7 + Math.sin(reactTimer * 18) * 0.38);
+    const laughJitter = Math.sin(time * 15.5) * 0.85;
+    const bounce = Math.sin(tNorm * Math.PI * 2) * 3.0;
+    bobY = -Math.abs(bounce) + laughJitter * 0.5;
+    torsoPitch = Math.sin(tNorm * Math.PI * 2) * 0.08 + (eyeMood === 'mischievous' ? -facing * 0.06 : 0);
+    leftArmAngle = eyeMood === 'surprised' ? -1.45 : -0.75;
+    rightArmAngle =
+      eyeMood === 'surprised'
+        ? 1.45
+        : -facing * (1.72 + Math.sin(reactTimer * 18) * 0.4);
     rightElbowBend = facing * 0.4;
-    headPitch = Math.sin(reactTimer * 12) * 0.16;
+    headPitch =
+      eyeMood === 'mischievous'
+        ? -facing * 0.1 + Math.sin(time * 13.5) * 0.09
+        : Math.sin(reactTimer * 12) * 0.16;
   }
 
   // Energy pulse boosts chest & rim luminance
@@ -594,17 +715,38 @@ export function drawMascotCharacter(
   ctx.lineTo(6, -10.2);
   ctx.stroke();
 
-  // Side Metallic Ear Pods + Glowing Vents
+  // Side Metallic Ear Pods + Glowing Vents (+ live listening wave when mic active)
+  const earX = -facing * 11.2 - (facing > 0 ? 0 : 2.6);
+  const earCenterX = earX + 1.4;
+  const earCenterY = -3.4;
   ctx.fillStyle = '#27273a';
-  ctx.strokeStyle = '#a1a1aa';
-  ctx.lineWidth = 0.8;
+  ctx.strokeStyle = isListening ? '#22ff88' : '#a1a1aa';
+  ctx.lineWidth = isListening ? 1.15 : 0.8;
   ctx.beginPath();
-  ctx.roundRect(-facing * 11.2 - (facing > 0 ? 0 : 2.6), -6.5, 2.8, 6.2, 1.2);
+  ctx.roundRect(earX, -6.5, 2.8, 6.2, 1.2);
   ctx.fill();
   ctx.stroke();
 
-  ctx.fillStyle = primaryGlow;
+  const listenPulse = isListening ? 0.55 + 0.45 * Math.sin(time * 8.2) : 0;
+  ctx.fillStyle = isListening ? '#22ff88' : primaryGlow;
   ctx.fillRect(-facing * 10.5 - (facing > 0 ? 0 : 1.3), -4.5, 1.3, 2.4);
+
+  if (isListening) {
+    ctx.save();
+    for (let w = 0; w < 2; w++) {
+      const wavePhase = ((time * 1.9 + w * 0.5) % 1);
+      const waveRadius = 3.2 + wavePhase * 5.2;
+      const startAng = facing > 0 ? Math.PI * 0.68 : -Math.PI * 0.32;
+      const endAng = facing > 0 ? Math.PI * 1.32 : Math.PI * 0.32;
+      ctx.strokeStyle = '#22ff88';
+      ctx.globalAlpha = (1 - wavePhase) * (0.45 + listenPulse * 0.45);
+      ctx.lineWidth = 1.05;
+      ctx.beginPath();
+      ctx.arc(earCenterX, earCenterY, waveRadius, startAng, endAng);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
 
   // Dark Recessed Visor Slit + Bevel Frame
   ctx.fillStyle = '#06060b';
@@ -703,13 +845,20 @@ function drawVisorEyes(
 ): void {
   const { ex, ey, mood, time, primaryGlow, pulse, facing } = opts;
 
-  // Natural blink during calm/curious idle
+  // Natural periodic blink across lively idle/expressive moods
+  const canBlink =
+    mood === 'calm' ||
+    mood === 'curious' ||
+    mood === 'mischievous' ||
+    mood === 'excited' ||
+    mood === 'victory';
+  const blinkCycle = time % 3.7;
   const blink =
-    (mood === 'calm' || mood === 'curious') &&
-    Math.sin(time * 1.95) > 0.968;
+    canBlink &&
+    ((blinkCycle > 3.44 && blinkCycle < 3.56) || (Math.sin(time * 1.15) > 0.986));
 
   if (blink) {
-    ctx.fillStyle = primaryGlow;
+    ctx.fillStyle = mood === 'victory' ? '#22ff88' : primaryGlow;
     ctx.fillRect(ex - 4.7, ey - 0.2, 3.6, 1.2);
     ctx.fillRect(ex + 1.1, ey - 0.2, 3.6, 1.2);
     return;

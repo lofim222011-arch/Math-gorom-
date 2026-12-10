@@ -895,6 +895,7 @@ export function getLevel(levelId: number): LevelDef {
 /**
  * Keeps the player's saved checkpoint platform anchored while swapping in newly evolved
  * platforms, traps, doors, and triggers ahead of the checkpoint after an elimination.
+ * Prevents deleting platforms spanning across the checkpoint split boundary and deduplicates IDs.
  */
 export function getEvolvedLevelFromCheckpoint(
   prevLevel: LevelDef,
@@ -903,37 +904,85 @@ export function getEvolvedLevelFromCheckpoint(
   const fresh = getLevel(prevLevel.id);
   const splitX = activeSpawn.x + 85;
 
-  const keptPlatforms = prevLevel.platforms.filter((p) => p.x + p.w <= splitX + 40);
-  const evolvedPlatforms = fresh.platforms.filter((p) => p.x > splitX);
+  // Keep any platform that starts before or spans across the checkpoint zone (including the checkpoint floor!)
+  const keptPlatforms = prevLevel.platforms.filter(
+    (p) => p.x <= splitX + 40
+  );
+  const keptIds = new Set(keptPlatforms.map((p) => p.id));
 
-  const keptHazards = prevLevel.hazards.filter((h) => h.x < splitX);
-  const evolvedHazards = fresh.hazards.filter((h) => h.x >= splitX);
+  let keptRightEdge = splitX;
+  for (const p of keptPlatforms) {
+    if (p.kind !== 'fake_solid' && p.kind !== 'invisible_block') {
+      keptRightEdge = Math.max(keptRightEdge, p.x + p.w);
+    }
+  }
+
+  // Only add evolved platforms from fresh level beyond the rightmost kept ground and deduplicate IDs
+  const minNextX = Math.max(splitX + 20, keptRightEdge - 16);
+  const evolvedPlatforms = fresh.platforms.filter(
+    (p) => p.x >= minNextX && !keptIds.has(p.id)
+  );
+
+  const keptHazards = prevLevel.hazards.filter((h) => h.x < minNextX);
+  const keptHazardIds = new Set(keptHazards.map((h) => h.id));
+  const evolvedHazards = fresh.hazards.filter(
+    (h) => h.x >= minNextX && !keptHazardIds.has(h.id)
+  );
+
+  const dedupeById = <T extends { id: string }>(items: T[]): T[] => {
+    const seen = new Set<string>();
+    const out: T[] = [];
+    for (const item of items) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push(item);
+    }
+    return out;
+  };
 
   const evolvedDoors = fresh.doors.filter((d) => d.x >= splitX - 40);
-  const doors = evolvedDoors.length > 0 ? evolvedDoors : fresh.doors;
+  const hasRealAhead = evolvedDoors.some((d) => !d.isFake);
+  const prevRealDoors = prevLevel.doors.filter((d) => !d.isFake);
+  const doors = hasRealAhead
+    ? dedupeById(evolvedDoors)
+    : dedupeById([
+        ...(prevRealDoors.length > 0 ? prevRealDoors : fresh.doors.filter((d) => !d.isFake)),
+        ...evolvedDoors,
+      ]);
+
+  const allPlatforms = [...keptPlatforms, ...evolvedPlatforms];
+  let maxPlatRight = fresh.worldWidth ?? prevLevel.worldWidth ?? 960;
+  for (const p of allPlatforms) {
+    maxPlatRight = Math.max(maxPlatRight, p.x + p.w + 80);
+  }
+  for (const d of doors) {
+    maxPlatRight = Math.max(maxPlatRight, d.x + d.w + 90);
+  }
 
   const stitchedForCheckpoint: LevelDef = {
     ...fresh,
+    worldWidth: Math.max(prevLevel.worldWidth ?? 960, fresh.worldWidth ?? 960, maxPlatRight),
+    worldHeight: Math.max(prevLevel.worldHeight ?? 720, fresh.worldHeight ?? 720),
     spawn: { ...activeSpawn },
-    platforms: [...keptPlatforms, ...evolvedPlatforms],
+    platforms: allPlatforms,
     hazards: [...keptHazards, ...evolvedHazards],
-    doors,
-    checkpoints: [
-      ...(prevLevel.checkpoints ?? []).filter((c) => c.x <= splitX),
-      ...(fresh.checkpoints ?? []).filter((c) => c.x > splitX),
-    ],
-    gravityZones: [
-      ...(prevLevel.gravityZones ?? []).filter((g) => g.x + g.w <= splitX),
-      ...(fresh.gravityZones ?? []).filter((g) => g.x >= splitX - 20),
-    ],
-    buttons: [
-      ...(prevLevel.buttons ?? []).filter((b) => b.x < splitX),
-      ...(fresh.buttons ?? []).filter((b) => b.x >= splitX),
-    ],
-    triggers: [
-      ...(prevLevel.triggers ?? []).filter((t) => t.x < splitX),
-      ...(fresh.triggers ?? []).filter((t) => t.x >= splitX),
-    ],
+    doors: dedupeById(doors),
+    checkpoints: dedupeById([
+      ...(prevLevel.checkpoints ?? []).filter((c) => c.x <= minNextX),
+      ...(fresh.checkpoints ?? []).filter((c) => c.x > minNextX),
+    ]),
+    gravityZones: dedupeById([
+      ...(prevLevel.gravityZones ?? []).filter((g) => g.x + g.w <= minNextX),
+      ...(fresh.gravityZones ?? []).filter((g) => g.x >= minNextX - 20),
+    ]),
+    buttons: dedupeById([
+      ...(prevLevel.buttons ?? []).filter((b) => b.x < minNextX),
+      ...(fresh.buttons ?? []).filter((b) => b.x >= minNextX),
+    ]),
+    triggers: dedupeById([
+      ...(prevLevel.triggers ?? []).filter((t) => t.x < minNextX),
+      ...(fresh.triggers ?? []).filter((t) => t.x >= minNextX),
+    ]),
   };
 
   const validated = validateAndRepairLevel(stitchedForCheckpoint);

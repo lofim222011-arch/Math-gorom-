@@ -12,61 +12,71 @@ export interface HunterPersonalityConfig {
   baseSpeed: number;
   accel: number;
   decel: number;
+  turnRate: number;
   maxTerritorySpan: number;
   predictionWeight: number;
   postEmergeBoost: number;
   accentColor: string;
 }
 
+export const HUNTER_ATTACK_DURATION = 0.45;
+export const HUNTER_STRIKE_RANGE_X = 34;
+export const HUNTER_STRIKE_RANGE_Y = 52;
+
 export const HUNTER_CONFIGS: Record<UndergroundHunterType, HunterPersonalityConfig> = {
   slow_hunter: {
     id: 'slow_hunter',
-    baseSpeed: 74,
-    accel: 300,
-    decel: 360,
+    baseSpeed: 56,
+    accel: 135,
+    decel: 175,
+    turnRate: 5.2,
     maxTerritorySpan: 280,
-    predictionWeight: 0.15,
+    predictionWeight: 0.1,
     postEmergeBoost: 1.0,
     accentColor: '#fb923c',
   },
   fast_hunter: {
     id: 'fast_hunter',
-    baseSpeed: 152,
-    accel: 680,
-    decel: 580,
-    maxTerritorySpan: 155,
-    predictionWeight: 0.25,
-    postEmergeBoost: 1.12,
+    baseSpeed: 78,
+    accel: 185,
+    decel: 215,
+    turnRate: 6.8,
+    maxTerritorySpan: 175,
+    predictionWeight: 0.15,
+    postEmergeBoost: 1.0,
     accentColor: '#ff2e4c',
   },
   stalker: {
     id: 'stalker',
-    baseSpeed: 112,
-    accel: 500,
-    decel: 520,
+    baseSpeed: 66,
+    accel: 155,
+    decel: 190,
+    turnRate: 6.0,
     maxTerritorySpan: 240,
-    predictionWeight: 0.3,
-    postEmergeBoost: 1.05,
+    predictionWeight: 0.2,
+    postEmergeBoost: 1.0,
     accentColor: '#c084fc',
   },
   ambush_hunter: {
     id: 'ambush_hunter',
-    baseSpeed: 98,
-    accel: 620,
-    decel: 460,
-    maxTerritorySpan: 190,
-    predictionWeight: 0.2,
-    postEmergeBoost: 1.38,
+    baseSpeed: 62,
+    accel: 165,
+    decel: 185,
+    turnRate: 5.8,
+    maxTerritorySpan: 195,
+    predictionWeight: 0.12,
+    postEmergeBoost: 1.0,
     accentColor: '#f43f5e',
   },
   adaptive_hunter: {
     id: 'adaptive_hunter',
-    baseSpeed: 118,
-    accel: 540,
-    decel: 500,
+    baseSpeed: 72,
+    accel: 170,
+    decel: 200,
+    turnRate: 6.4,
     maxTerritorySpan: 255,
-    predictionWeight: 0.65,
-    postEmergeBoost: 1.1,
+    predictionWeight: 0.35,
+    postEmergeBoost: 1.0,
     accentColor: '#22ff88',
   },
 };
@@ -228,8 +238,14 @@ export function computeHunterTerritory(
   const cfg = HUNTER_CONFIGS[hunterType];
   const halfSpan = cfg.maxTerritorySpan / 2;
 
-  let minX = h.minX !== undefined ? Math.max(groundLeft + 4, h.minX) : Math.max(groundLeft + 4, cx - halfSpan);
-  let maxX = h.maxX !== undefined ? Math.min(groundRight - 4, h.maxX) : Math.min(groundRight - 4, cx + halfSpan);
+  let minX =
+    h.minX !== undefined
+      ? Math.max(groundLeft + 4, h.minX)
+      : Math.max(groundLeft + 4, cx - halfSpan);
+  let maxX =
+    h.maxX !== undefined
+      ? Math.min(groundRight - 4, h.maxX)
+      : Math.min(groundRight - 4, cx + halfSpan);
 
   // Ensure initial hazard lies inside its own territory bounds
   minX = Math.min(minX, h.x);
@@ -264,12 +280,19 @@ export interface HunterStepInput {
   popped: boolean;
   popProgress: number;
   emergeTimer: number;
+  hunterState: UndergroundHunterState;
+  attacked: boolean;
+  attackTimer: number;
+  attackDir: 1 | -1;
+  facingDir: number;
+  runCycle: number;
   hunterType: UndergroundHunterType;
   minX: number;
   maxX: number;
   trackSpeed?: number;
   enableTracking: boolean;
   aiSpeedMult: number;
+  attackCooldown?: number;
 }
 
 export interface HunterStepResult {
@@ -278,126 +301,52 @@ export interface HunterStepResult {
   vx: number;
   hunterState: UndergroundHunterState;
   emergeTimer: number;
+  attacked: boolean;
+  attackTimer: number;
+  attackCooldown: number;
+  attackDir: 1 | -1;
+  facingDir: number;
+  runCycle: number;
   steppedGroundY: boolean;
   hitBoundary: boolean;
   emitDust: boolean;
+  didStartAttack: boolean;
+  didCompleteAttack: boolean;
 }
 
-/**
- * Updates a single Underground Hunter trap's autonomous state, target tracking,
- * Devil Brain X.2 tactical anticipation, ground collision adherence, and strict area clamping.
- */
-export function stepUndergroundHunter(
+function applyGroundedHorizontalStep(
   trap: HunterStepInput,
+  proposedVx: number,
   dt: number,
-  playerCx: number,
-  playerVx: number,
-  platforms: HunterGroundPlatform[],
-  levelId: number
-): HunterStepResult {
-  // 1. UNDERGROUND IDLE STATE: Completely hidden, completely stationary, zero tracking
-  if (!trap.popped) {
-    return {
-      x: trap.origX,
-      y: trap.origY,
-      vx: 0,
-      hunterState: 'underground_idle',
-      emergeTimer: 0,
-      steppedGroundY: false,
-      hitBoundary: false,
-      emitDust: false,
-    };
-  }
-
-  const nextEmergeTimer = trap.emergeTimer + dt;
-
-  // 2. EMERGENCE TRANSITION: Finish emerging cleanly before horizontal pursuit begins
-  if (!trap.enableTracking || trap.popProgress < 0.72) {
-    return {
-      x: trap.x,
-      y: trap.y,
-      vx: 0,
-      hunterState: 'emerging',
-      emergeTimer: nextEmergeTimer,
-      steppedGroundY: false,
-      hitBoundary: false,
-      emitDust: false,
-    };
-  }
-
-  const cfg = HUNTER_CONFIGS[trap.hunterType];
-  const profile = devilBrain.getProfile();
-  const prediction = devilBrain.getPrediction();
-
-  // Difficulty scaling (gentle fairness curve on early levels, brisker on higher levels)
-  const levelScale = clamp(0.82 + levelId * 0.015, 0.84, 1.24);
-  const brainScale = clamp(0.92 + profile.adaptiveDifficultyScore * 0.2, 0.9, 1.18);
-  const emergeBurst = nextEmergeTimer < 1.15 ? cfg.postEmergeBoost : 1.0;
-
-  const maxSpeed = clamp(
-    (trap.trackSpeed ?? cfg.baseSpeed) * levelScale * brainScale * trap.aiSpeedMult * emergeBurst,
-    50,
-    210
-  );
-
-  // 3. INTELLIGENT TARGET COMPUTATION (Devil Brain X.2 connected, non-omniscient)
-  const trapCx = trap.x + trap.w / 2;
-  let desiredTargetX = playerCx;
-
-  if (trap.hunterType === 'adaptive_hunter') {
-    // Analyze escapes & direction changes: anticipate smoothly if steady, guard center if juking
-    if (profile.directionChangeRate > 0.55) {
-      const zoneCenter = (trap.minX + trap.maxX) / 2;
-      desiredTargetX = playerCx * 0.65 + zoneCenter * 0.35;
-    } else if (prediction.confidence >= 0.52) {
-      desiredTargetX = playerCx * (1 - cfg.predictionWeight) + prediction.predictedX * cfg.predictionWeight;
-    }
-  } else if (trap.hunterType === 'stalker') {
-    // Follows smooth lead in player's direction without erratic jitter
-    const lead = clamp(playerVx * 0.14, -26, 26);
-    desiredTargetX = playerCx + lead;
-  } else if (cfg.predictionWeight > 0 && Math.abs(playerVx) > 80) {
-    const lead = clamp(playerVx * 0.18 * cfg.predictionWeight, -28, 28);
-    desiredTargetX = playerCx + lead;
-  }
-
-  // Clamp target strictly inside own territory [minX, maxX]
+  platforms: HunterGroundPlatform[]
+): {
+  nextX: number;
+  nextY: number;
+  nextVx: number;
+  hitBoundary: boolean;
+  steppedGroundY: boolean;
+} {
   const minTrapX = trap.minX;
   const maxTrapX = Math.max(trap.minX, trap.maxX - trap.w);
-  const clampedTargetCx = clamp(desiredTargetX, minTrapX + trap.w / 2, maxTrapX + trap.w / 2);
-  const deltaX = clampedTargetCx - trapCx;
-  const targetOutsideZone = Math.abs(clampedTargetCx - desiredTargetX) > 0.5;
-  const deadband = targetOutsideZone ? 0.5 : 6;
 
-  // Deadband (6px under player, 0.5px at boundary) prevents micro-jitter while letting trap reach edges
-  let desiredVx = 0;
-  if (Math.abs(deltaX) > deadband) {
-    // Smooth proportional deceleration as hunter nears target or boundary
-    const slowFactor = Math.min(1, Math.abs(deltaX) / 28);
-    desiredVx = Math.sign(deltaX) * maxSpeed * Math.max(0.35, slowFactor);
-  }
-
-  const isReversing = trap.vx !== 0 && desiredVx !== 0 && Math.sign(desiredVx) !== Math.sign(trap.vx);
-  const accelRate = desiredVx === 0 || isReversing ? cfg.decel : cfg.accel;
-  let nextVx = moveTowards(trap.vx, desiredVx, accelRate * dt);
+  let nextVx = proposedVx;
   let nextX = trap.x + nextVx * dt;
   let nextY = trap.y;
   let hitBoundary = false;
   let steppedGroundY = false;
 
-  // 4. HARD TERRITORY BOUNDARY CLAMP (Never crosses minX or maxX)
+  // Hard territory boundary clamp (never leaves assigned territory)
   if (nextX <= minTrapX) {
     nextX = minTrapX;
     if (nextVx < 0) nextVx = 0;
-    if (playerCx < minTrapX + trap.w / 2) hitBoundary = true;
+    hitBoundary = true;
   } else if (nextX >= maxTrapX) {
     nextX = maxTrapX;
     if (nextVx > 0) nextVx = 0;
-    if (playerCx > maxTrapX + trap.w / 2) hitBoundary = true;
+    hitBoundary = true;
   }
 
-  // 5. GROUND & SOLID WALL COLLISION PHYSICS
-  // 5a. Check solid wall collision at proposed X
+  // Solid wall check along surface
   const wallHit = platforms.find(
     (p) =>
       isWalkableGround(p) &&
@@ -416,7 +365,7 @@ export function stepUndergroundHunter(
     hitBoundary = true;
   }
 
-  // 5b. Check continuous supporting ground directly underneath left & right edges of trap
+  // Continuous supporting ground check under both left and right feet
   const footY = trap.y + trap.h;
   const checkLeftX = nextX + 4;
   const checkRightX = nextX + trap.w - 4;
@@ -436,7 +385,6 @@ export function stepUndergroundHunter(
   );
 
   if (!leftSupport || !rightSupport) {
-    // Do not float over pits or drop off unsupported ledges
     nextX = trap.x;
     nextVx = 0;
     hitBoundary = true;
@@ -444,26 +392,292 @@ export function stepUndergroundHunter(
     const targetGroundY = Math.min(leftSupport.y, rightSupport.y);
     const targetY = targetGroundY - trap.h;
     if (Math.abs(targetY - trap.y) > 0.25) {
-      nextY = moveTowards(trap.y, targetY, 140 * dt);
+      nextY = moveTowards(trap.y, targetY, 120 * dt);
       steppedGroundY = true;
     } else {
       nextY = targetY;
     }
   }
 
-  const hunterState: UndergroundHunterState =
-    hitBoundary && Math.abs(nextVx) < 4 ? 'boundary_hold' : 'hunting';
+  return { nextX, nextY, nextVx, hitBoundary, steppedGroundY };
+}
 
-  const emitDust = Math.abs(nextVx) > 32 && Math.random() < dt * 9.5;
+/**
+ * DEVIL BRAIN X.3 Ground Hunter Trap AI:
+ * 1. underground_idle: Completely hidden & stationary underground.
+ * 2. emerging: Slow emergence animation with soil/dust; zero horizontal motion.
+ * 3. hunting / boundary_hold: Slow grounded tracking within strict [minX, maxX] territory.
+ * 4. attacking: Controlled melee strike when conditions are met.
+ * 5. cooldown -> hunting: Brief re-arm pause after strike, then resumes pursuit and can attack again!
+ */
+export function stepUndergroundHunter(
+  trap: HunterStepInput,
+  dt: number,
+  playerCx: number,
+  playerVx: number,
+  playerFootY: number,
+  platforms: HunterGroundPlatform[],
+  levelId: number
+): HunterStepResult {
+  const cfg = HUNTER_CONFIGS[trap.hunterType];
+  const trapCx = trap.x + trap.w / 2;
+  const trapFootY = trap.y + trap.h;
+  const lookSign: 1 | -1 = playerCx >= trapCx ? 1 : -1;
+  let nextCooldown = Math.max(0, (trap.attackCooldown ?? 0) - dt);
+
+  // 1. UNDERGROUND IDLE STATE: Completely hidden, stationary, zero tracking or attacking
+  if (!trap.popped) {
+    return {
+      x: trap.origX,
+      y: trap.origY,
+      vx: 0,
+      hunterState: 'underground_idle',
+      emergeTimer: 0,
+      attacked: false,
+      attackTimer: 0,
+      attackCooldown: 0,
+      attackDir: lookSign,
+      facingDir: lookSign,
+      runCycle: 0,
+      steppedGroundY: false,
+      hitBoundary: false,
+      emitDust: false,
+      didStartAttack: false,
+      didCompleteAttack: false,
+    };
+  }
+
+  const nextEmergeTimer = trap.emergeTimer + dt;
+
+  // 2. EMERGENCE TRANSITION: Must complete 100% before starting movement or attacking
+  if (trap.popProgress < 1) {
+    const nextFacing = moveTowards(trap.facingDir, lookSign, cfg.turnRate * dt);
+    return {
+      x: trap.origX,
+      y: trap.origY,
+      vx: 0,
+      hunterState: 'emerging',
+      emergeTimer: nextEmergeTimer,
+      attacked: false,
+      attackTimer: 0,
+      attackCooldown: 0,
+      attackDir: lookSign,
+      facingDir: nextFacing,
+      runCycle: 0,
+      steppedGroundY: false,
+      hitBoundary: false,
+      emitDust: Math.random() < dt * 15,
+      didStartAttack: false,
+      didCompleteAttack: false,
+    };
+  }
+
+  const profile = devilBrain.getProfile();
+  const prediction = devilBrain.getPrediction();
+
+  // Gentle controlled difficulty curve; always capped slow compared to player speed (270 px/s)
+  const levelScale = clamp(0.88 + levelId * 0.008, 0.88, 1.12);
+  const brainScale = clamp(0.94 + profile.adaptiveDifficultyScore * 0.14, 0.92, 1.1);
+  const maxSpeed = clamp(
+    (trap.trackSpeed ?? cfg.baseSpeed) * levelScale * brainScale * clamp(trap.aiSpeedMult, 0.88, 1.16),
+    45,
+    98
+  );
+
+  // 4. ACTIVE CONTROLLED ATTACK EXECUTION (Re-arms via brief cooldown instead of permanent disable)
+  if (trap.hunterState === 'attacking') {
+    const nextAttackTimer = trap.attackTimer + dt;
+    if (nextAttackTimer >= HUNTER_ATTACK_DURATION) {
+      const rearmDelay = clamp(1.25 - profile.adaptiveDifficultyScore * 0.38, 0.72, 1.35);
+      return {
+        x: trap.x,
+        y: trap.y,
+        vx: 0,
+        hunterState: 'cooldown',
+        emergeTimer: nextEmergeTimer,
+        attacked: false,
+        attackTimer: 0,
+        attackCooldown: rearmDelay,
+        attackDir: trap.attackDir,
+        facingDir: trap.attackDir,
+        runCycle: trap.runCycle,
+        steppedGroundY: false,
+        hitBoundary: false,
+        emitDust: false,
+        didStartAttack: false,
+        didCompleteAttack: true,
+      };
+    }
+
+    let lungeDesiredVx = 0;
+    if (trap.enableTracking) {
+      if (nextAttackTimer < 0.12) {
+        lungeDesiredVx = 0;
+      } else if (nextAttackTimer < 0.28) {
+        lungeDesiredVx = trap.attackDir * Math.min(108, maxSpeed * 1.42);
+      } else {
+        lungeDesiredVx = 0;
+      }
+    }
+
+    const smoothedVx = moveTowards(trap.vx, lungeDesiredVx, cfg.decel * 1.35 * dt);
+    const step = trap.enableTracking
+      ? applyGroundedHorizontalStep(trap, smoothedVx, dt, platforms)
+      : {
+          nextX: trap.x,
+          nextY: trap.y,
+          nextVx: 0,
+          hitBoundary: false,
+          steppedGroundY: false,
+        };
+
+    const nextFacing = moveTowards(trap.facingDir, trap.attackDir, cfg.turnRate * 1.6 * dt);
+    const nextRunCycle = trap.runCycle + Math.abs(step.nextVx) * dt * 0.26;
+
+    return {
+      x: step.nextX,
+      y: step.nextY,
+      vx: step.nextVx,
+      hunterState: 'attacking',
+      emergeTimer: nextEmergeTimer,
+      attacked: true,
+      attackTimer: nextAttackTimer,
+      attackCooldown: nextCooldown,
+      attackDir: trap.attackDir,
+      facingDir: nextFacing,
+      runCycle: nextRunCycle,
+      steppedGroundY: step.steppedGroundY,
+      hitBoundary: step.hitBoundary,
+      emitDust: Math.abs(step.nextVx) > 20 && Math.random() < dt * 14,
+      didStartAttack: false,
+      didCompleteAttack: false,
+    };
+  }
+
+  // Trigger attack once emerged, off cooldown, & within melee strike range (repeatable!)
+  const pursuitReady = trap.enableTracking ? nextEmergeTimer >= 0.72 : nextEmergeTimer >= 0.65;
+  const strikeReachX = trap.enableTracking ? HUNTER_STRIKE_RANGE_X : trap.w / 2 + 18;
+  const inStrikeX = Math.abs(playerCx - trapCx) <= strikeReachX;
+  const inStrikeY = Math.abs(playerFootY - trapFootY) <= HUNTER_STRIKE_RANGE_Y;
+
+  if (nextCooldown <= 0 && !trap.attacked && pursuitReady && inStrikeX && inStrikeY) {
+    return {
+      x: trap.x,
+      y: trap.y,
+      vx: trap.vx * 0.4,
+      hunterState: 'attacking',
+      emergeTimer: nextEmergeTimer,
+      attacked: true,
+      attackTimer: 0,
+      attackCooldown: 0,
+      attackDir: lookSign,
+      facingDir: moveTowards(trap.facingDir, lookSign, cfg.turnRate * dt),
+      runCycle: trap.runCycle,
+      steppedGroundY: false,
+      hitBoundary: false,
+      emitDust: true,
+      didStartAttack: true,
+      didCompleteAttack: false,
+    };
+  }
+
+  // Stationary upward pop_spike on narrow ledge (remains armed and active, turns toward player)
+  if (!trap.enableTracking) {
+    return {
+      x: trap.x,
+      y: trap.y,
+      vx: 0,
+      hunterState: nextCooldown > 0 ? 'cooldown' : 'hunting',
+      emergeTimer: nextEmergeTimer,
+      attacked: false,
+      attackTimer: 0,
+      attackCooldown: nextCooldown,
+      attackDir: lookSign,
+      facingDir: moveTowards(trap.facingDir, lookSign, cfg.turnRate * dt),
+      runCycle: trap.runCycle,
+      steppedGroundY: false,
+      hitBoundary: false,
+      emitDust: false,
+      didStartAttack: false,
+      didCompleteAttack: false,
+    };
+  }
+
+  // 3. SLOW GROUNDED PLAYER TRACKING WITHIN INDIVIDUAL TERRITORY
+  // Brief recovery pause at start of cooldown (0.3s) then smoothly resumes pursuit
+  const recoveringStance = nextCooldown > 0.72;
+  let desiredTargetX = playerCx;
+  if (trap.hunterType === 'adaptive_hunter') {
+    if (profile.directionChangeRate > 0.6) {
+      const zoneCenter = (trap.minX + trap.maxX) / 2;
+      desiredTargetX = playerCx * 0.72 + zoneCenter * 0.28;
+    } else if (prediction.confidence >= 0.55) {
+      const predTarget = prediction.jumpPhase !== 'grounded' && prediction.predictedLandingX !== undefined
+        ? prediction.predictedLandingX
+        : prediction.predictedX;
+      desiredTargetX =
+        playerCx * (1 - cfg.predictionWeight) + predTarget * cfg.predictionWeight;
+    }
+  } else if (cfg.predictionWeight > 0 && Math.abs(playerVx) > 90) {
+    const lead = clamp(playerVx * 0.14 * cfg.predictionWeight, -22, 22);
+    desiredTargetX = playerCx + lead;
+  }
+
+  const minTrapX = trap.minX;
+  const maxTrapX = Math.max(trap.minX, trap.maxX - trap.w);
+  const clampedTargetCx = clamp(desiredTargetX, minTrapX + trap.w / 2, maxTrapX + trap.w / 2);
+  const deltaX = clampedTargetCx - trapCx;
+  const targetOutsideZone = Math.abs(clampedTargetCx - desiredTargetX) > 0.5;
+  const deadband = targetOutsideZone ? 0.5 : 8;
+
+  let desiredVx = 0;
+  if (!recoveringStance && Math.abs(deltaX) > deadband) {
+    const slowFactor = Math.min(1, Math.abs(deltaX) / 36);
+    desiredVx = Math.sign(deltaX) * maxSpeed * Math.max(0.32, slowFactor);
+  }
+
+  const isReversing =
+    trap.vx !== 0 && desiredVx !== 0 && Math.sign(desiredVx) !== Math.sign(trap.vx);
+  const accelRate = desiredVx === 0 || isReversing ? cfg.decel : cfg.accel;
+  const smoothedVx = moveTowards(trap.vx, desiredVx, accelRate * dt);
+
+  const step = applyGroundedHorizontalStep(trap, smoothedVx, dt, platforms);
+  const boundaryReached =
+    step.hitBoundary ||
+    (targetOutsideZone &&
+      ((playerCx < minTrapX + trap.w / 2 && step.nextX <= minTrapX + 1) ||
+        (playerCx > maxTrapX + trap.w / 2 && step.nextX >= maxTrapX - 1)));
+
+  const turnTarget =
+    Math.abs(step.nextVx) > 8 ? Math.sign(step.nextVx) : lookSign;
+  const nextFacing = moveTowards(trap.facingDir, turnTarget, cfg.turnRate * dt);
+  const nextRunCycle = trap.runCycle + Math.abs(step.nextVx) * dt * 0.24;
+
+  const hunterState: UndergroundHunterState =
+    nextCooldown > 0
+      ? 'cooldown'
+      : boundaryReached && Math.abs(step.nextVx) < 4
+        ? 'boundary_hold'
+        : 'hunting';
+
+  const emitDust = Math.abs(step.nextVx) > 14 && Math.random() < dt * 8.5;
 
   return {
-    x: nextX,
-    y: nextY,
-    vx: nextVx,
+    x: step.nextX,
+    y: step.nextY,
+    vx: step.nextVx,
     hunterState,
     emergeTimer: nextEmergeTimer,
-    steppedGroundY,
-    hitBoundary,
+    attacked: false,
+    attackTimer: 0,
+    attackCooldown: nextCooldown,
+    attackDir: lookSign,
+    facingDir: nextFacing,
+    runCycle: nextRunCycle,
+    steppedGroundY: step.steppedGroundY,
+    hitBoundary: boundaryReached,
     emitDust,
+    didStartAttack: false,
+    didCompleteAttack: false,
   };
 }
