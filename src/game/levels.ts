@@ -2,6 +2,7 @@ import { devilBrain } from './devilBrain';
 import { devilEvolution } from './devilEvolution';
 import { expandStoryLevel, generateInfiniteLevel, validateAndRepairLevel } from './generator';
 import { getDifficultyTier, getWorldThemeForLevel } from './themes';
+import { EXTRA_LEVELS } from './extraLevels';
 import type { LevelDef } from './types';
 
 export const WORLD_WIDTH = 960;
@@ -867,6 +868,7 @@ export const LEVELS: LevelDef[] = [
       ],
     },
   },
+  ...EXTRA_LEVELS,
 ];
 
 const LEVEL_CACHE = new Map<string, LevelDef>();
@@ -904,29 +906,21 @@ export function getEvolvedLevelFromCheckpoint(
   const fresh = getLevel(prevLevel.id);
   const splitX = activeSpawn.x + 85;
 
-  // Keep any platform that starts before or spans across the checkpoint zone (including the checkpoint floor!)
-  const keptPlatforms = prevLevel.platforms.filter(
-    (p) => p.x <= splitX + 40
-  );
+  const boundaryX = splitX + 40;
+
+  // Keep every platform starting at or before boundaryX (including wide floors spanning past it)
+  // and fetch every fresh evolved platform strictly past boundaryX so zero platforms drop in a dead zone.
+  const keptPlatforms = prevLevel.platforms.filter((p) => p.x <= boundaryX);
   const keptIds = new Set(keptPlatforms.map((p) => p.id));
 
-  let keptRightEdge = splitX;
-  for (const p of keptPlatforms) {
-    if (p.kind !== 'fake_solid' && p.kind !== 'invisible_block') {
-      keptRightEdge = Math.max(keptRightEdge, p.x + p.w);
-    }
-  }
-
-  // Only add evolved platforms from fresh level beyond the rightmost kept ground and deduplicate IDs
-  const minNextX = Math.max(splitX + 20, keptRightEdge - 16);
   const evolvedPlatforms = fresh.platforms.filter(
-    (p) => p.x >= minNextX && !keptIds.has(p.id)
+    (p) => p.x > boundaryX && !keptIds.has(p.id)
   );
 
-  const keptHazards = prevLevel.hazards.filter((h) => h.x < minNextX);
+  const keptHazards = prevLevel.hazards.filter((h) => h.x <= boundaryX);
   const keptHazardIds = new Set(keptHazards.map((h) => h.id));
   const evolvedHazards = fresh.hazards.filter(
-    (h) => h.x >= minNextX && !keptHazardIds.has(h.id)
+    (h) => h.x > boundaryX && !keptHazardIds.has(h.id)
   );
 
   const dedupeById = <T extends { id: string }>(items: T[]): T[] => {
@@ -968,20 +962,24 @@ export function getEvolvedLevelFromCheckpoint(
     hazards: [...keptHazards, ...evolvedHazards],
     doors: dedupeById(doors),
     checkpoints: dedupeById([
-      ...(prevLevel.checkpoints ?? []).filter((c) => c.x <= minNextX),
-      ...(fresh.checkpoints ?? []).filter((c) => c.x > minNextX),
+      ...(prevLevel.checkpoints ?? []).filter((c) => c.x <= boundaryX),
+      ...(fresh.checkpoints ?? []).filter((c) => c.x > boundaryX),
     ]),
     gravityZones: dedupeById([
-      ...(prevLevel.gravityZones ?? []).filter((g) => g.x + g.w <= minNextX),
-      ...(fresh.gravityZones ?? []).filter((g) => g.x >= minNextX - 20),
+      ...(prevLevel.gravityZones ?? []).filter((g) => g.x <= boundaryX),
+      ...(fresh.gravityZones ?? []).filter((g) => g.x > boundaryX),
+    ]),
+    physicsObjects: dedupeById([
+      ...(prevLevel.physicsObjects ?? []).filter((po) => po.x <= boundaryX),
+      ...(fresh.physicsObjects ?? []).filter((po) => po.x > boundaryX),
     ]),
     buttons: dedupeById([
-      ...(prevLevel.buttons ?? []).filter((b) => b.x < minNextX),
-      ...(fresh.buttons ?? []).filter((b) => b.x >= minNextX),
+      ...(prevLevel.buttons ?? []).filter((b) => b.x <= boundaryX),
+      ...(fresh.buttons ?? []).filter((b) => b.x > boundaryX),
     ]),
     triggers: dedupeById([
-      ...(prevLevel.triggers ?? []).filter((t) => t.x < minNextX),
-      ...(fresh.triggers ?? []).filter((t) => t.x >= minNextX),
+      ...(prevLevel.triggers ?? []).filter((t) => t.x <= boundaryX),
+      ...(fresh.triggers ?? []).filter((t) => t.x > boundaryX),
     ]),
   };
 

@@ -11,7 +11,6 @@ import {
   FinalVictoryModal,
 } from './components/OutcomeModals';
 import { PauseModal } from './components/PauseModal';
-import { OfflineIndicator } from './components/PWAInstallButton';
 import { RecordsModal } from './components/RecordsModal';
 import { SettingsModal } from './components/SettingsModal';
 import { TitleScreen } from './components/TitleScreen';
@@ -22,6 +21,7 @@ import { soundEngine } from './game/audio';
 import { devilBrain } from './game/devilBrain';
 import { devilEvolution } from './game/devilEvolution';
 import { GameEngine, type VictoryEnginePayload } from './game/engine';
+import { homeCharacterBrain } from './game/homeCharacterBrain';
 import { homeVoiceEngine } from './game/homeVoiceEngine';
 import { getLevel } from './game/levels';
 import { VIEWPORT_HEIGHT, VIEWPORT_WIDTH } from './game/renderer';
@@ -632,11 +632,11 @@ export default function App() {
             totalDeaths: progress.totalDeaths,
             completedCount: progress.completedLevels.length,
           }}
-          sfxEnabled={settings.sfxEnabled}
           musicEnabled={settings.musicEnabled}
           voiceEnabled={settings.voiceEnabled}
           voiceLanguage={settings.voiceLanguage}
           voiceVolume={settings.voiceVolume}
+          graphicsPreset={settings.graphics.preset}
           returningFromGame={returningToHome}
           suppressInitialGreeting={suppressTitleGreeting}
           onStart={handleStartFromTitle}
@@ -644,11 +644,6 @@ export default function App() {
             setReturningToHome(true);
             setReturnScreen('TITLE_MENU');
             setScreen('LEVEL_SELECT');
-          }}
-          onOpenRecords={() => {
-            setReturningToHome(true);
-            setReturnScreen('TITLE_MENU');
-            setScreen('RECORDS');
           }}
           onOpenSettings={() => {
             setReturningToHome(true);
@@ -659,29 +654,6 @@ export default function App() {
             setReturningToHome(true);
             setReturnScreen('TITLE_MENU');
             setScreen('ABOUT');
-          }}
-          onToggleSfx={() => {
-            soundEngine.unlock();
-            setSettings((prev) => ({
-              ...prev,
-              sfxEnabled: !prev.sfxEnabled,
-            }));
-          }}
-          onToggleMusic={() => {
-            soundEngine.unlock();
-            setSettings((prev) => {
-              const nextMusic = !prev.musicEnabled;
-              if (nextMusic) {
-                soundEngine.setPreferences(prev.sfxEnabled, true, prev.voiceEnabled);
-                soundEngine.playMenuMusic();
-              } else {
-                soundEngine.stopMusic();
-              }
-              return {
-                ...prev,
-                musicEnabled: nextMusic,
-              };
-            });
           }}
         />
       )}
@@ -909,11 +881,15 @@ export default function App() {
           playerName={playerName || 'বীর'}
           progress={progress}
           currentLevelId={currentLevelId}
+          voiceLanguage={settings.voiceLanguage}
           onSelectLevel={(lvlId) => {
             if (!playerName.trim()) {
               setPlayerName('বীর');
             }
             startLevel(lvlId);
+          }}
+          onOpenRecords={() => {
+            setScreen('RECORDS');
           }}
           onClose={() => setScreen(returnScreen)}
         />
@@ -929,34 +905,25 @@ export default function App() {
       )}
 
       {/* About */}
-      {screen === 'ABOUT' && <AboutModal onClose={() => setScreen(returnScreen)} />}
+      {screen === 'ABOUT' && (
+        <AboutModal
+          voiceLanguage={settings.voiceLanguage}
+          onClose={() => setScreen(returnScreen)}
+        />
+      )}
 
       {/* Settings */}
       {screen === 'SETTINGS' && (
         <SettingsModal
-          playerName={playerName || 'বীর'}
           settings={settings}
           onUpdateSettings={setSettings}
-          onChangeName={(newName) => {
-            setPlayerName(newName);
-            try {
-              localStorage.setItem(STORAGE_NAME_KEY, newName);
-            } catch {
-              // ignore
-            }
-          }}
           onResetProgress={() => {
             devilBrain.resetProfile();
             devilEvolution.reset();
+            homeCharacterBrain.resetMemory();
             setProgress(DEFAULT_PROGRESS);
             setCurrentLevelId(1);
             setRunDeaths(0);
-          }}
-          onReplayLogoIntro={() => {
-            soundEngine.unlock();
-            setSuppressTitleGreeting(false);
-            setScreen('TITLE_MENU');
-            setShowCinematicIntro(true);
           }}
           onClose={() => setScreen(returnScreen)}
         />
@@ -965,7 +932,7 @@ export default function App() {
       {/* Fake Victory Twist (Level 20) */}
       {screen === 'FAKE_VICTORY' && <FakeVictoryOverlay onStartPhase2={handleStartPhase2} />}
 
-      {/* True Personalized Final Victory + Infinite Mode Gateway */}
+      {/* True Personalized Final Victory + Level 21-50+ Gateway */}
       {screen === 'FINAL_VICTORY' && (
         <FinalVictoryModal
           playerName={playerName || 'বীর'}
@@ -991,9 +958,6 @@ export default function App() {
       {isTouchDevice && isPortrait && (
         <LandscapeGuard onRequestLandscapeFullscreen={requestLandscapeFullscreen} />
       )}
-
-      {/* Offline Status Indicator */}
-      <OfflineIndicator />
 
       {/* Hidden Developer-Only AI Intelligence & Debug Panel (?dev=1 or F9 / Ctrl+Shift+D) */}
       {showAIDebug && (

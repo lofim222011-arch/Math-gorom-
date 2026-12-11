@@ -10,6 +10,10 @@ import type {
   RuntimePhysicsObject,
 } from './physicsPranks';
 import type {
+  EvolvedPlatformState,
+  TrapEvolutionSnapshot,
+} from './trapEvolution';
+import type {
   CheckpointDef,
   DoorDef,
   GraphicsSettings,
@@ -44,6 +48,7 @@ export interface RenderPlatform extends PlatformDef {
   teleportFlash?: number;
   aiState?: TrapBrainState;
   physics?: PlatformPhysicsRuntime;
+  evo?: EvolvedPlatformState;
 }
 
 export interface RenderHazard extends HazardDef {
@@ -128,6 +133,9 @@ export interface RenderPlayerState {
   animState: CharacterAnimState;
   victoryStyle?: VictoryAnimationStyle;
   victoryTime?: number;
+  worldScale?: number;
+  morphTelegraph?: boolean;
+  morphPulsePhase?: number;
 }
 
 export interface RenderVictoryFx {
@@ -165,6 +173,7 @@ export interface RenderFrameState {
   idleAnvil: { x: number; y: number; active: boolean } | null;
   physicsObjects?: RuntimePhysicsObject[];
   illusions?: OpticalIllusionFrameSnapshot;
+  trapEvolution?: TrapEvolutionSnapshot;
   particles: Particle[];
   shockwaves: Shockwave[];
   floatingTags: FloatingTag[];
@@ -472,6 +481,11 @@ export function renderGameFrame(ctx: CanvasRenderingContext2D, state: RenderFram
           }
           drawPhysicsObject(ctx, obj, allowBloom);
         }
+      }
+
+      // 14.8 Extreme Trap Evolution World Nodes (Clone Decoys, Teleport Pads, Gravity Switch, Fake Exits, Shadow Trap)
+      if (state.trapEvolution) {
+        drawTrapEvolutionLayer(ctx, state.trapEvolution, camX, camY, zoomPadScale, time, allowBloom);
       }
 
   // 15. Idle Anvil Trap
@@ -1048,11 +1062,18 @@ function draw25DPlatform(
     return;
   }
 
-  // Phased-out temp_safe platform renders as translucent ghost outline
-  if (plat.kind === 'temp_safe' && plat.isPhasedOut) {
+  // Phased-out temp_safe, phantom_floor, mimic_platform, or vanishing_bridge renders as ghost outline
+  if (
+    (plat.kind === 'temp_safe' ||
+      plat.kind === 'phantom_floor' ||
+      plat.kind === 'mimic_platform' ||
+      plat.kind === 'vanishing_bridge') &&
+    plat.isPhasedOut
+  ) {
+    const isPhantom = plat.kind === 'phantom_floor' || plat.kind === 'mimic_platform';
     ctx.save();
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
-    ctx.fillStyle = 'rgba(56, 189, 248, 0.06)';
+    ctx.strokeStyle = isPhantom ? 'rgba(192, 132, 252, 0.45)' : 'rgba(56, 189, 248, 0.4)';
+    ctx.fillStyle = isPhantom ? 'rgba(168, 85, 247, 0.08)' : 'rgba(56, 189, 248, 0.07)';
     ctx.lineWidth = 1.5;
     ctx.setLineDash([5, 5]);
     ctx.fillRect(plat.x, plat.y, plat.w, plat.h);
@@ -1076,6 +1097,21 @@ function draw25DPlatform(
   const y = plat.y + jitterY + illY + physBendY;
   const { w, h } = plat;
   const bevel = 6;
+
+  // Fake moving rail ghost indicator (fake_moving_platform visual-only illusion)
+  if (illusionTransform && illusionTransform.fakeMovingRailSpan > 0) {
+    const span = illusionTransform.fakeMovingRailSpan;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(168, 85, 247, 0.36)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([4, 5]);
+    ctx.beginPath();
+    ctx.moveTo(plat.x - span + w / 2, plat.y + h / 2);
+    ctx.lineTo(plat.x + span + w / 2, plat.y + h / 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
 
   ctx.save();
 
@@ -1117,10 +1153,10 @@ function draw25DPlatform(
   }
 
   if (!isDisguisedIdle) {
-    if (plat.kind === 'crumble' || plat.kind === 'hidden_hole') {
-      topCol = '#5c3322';
-      frontCol = '#2a1612';
-      trimCol = plat.kind === 'hidden_hole' ? '#ff2e4c' : '#f97316';
+    if (plat.kind === 'crumble' || plat.kind === 'hidden_hole' || plat.kind === 'delayed_collapse') {
+      topCol = plat.kind === 'delayed_collapse' && !plat.evo?.delayedArmed ? theme.platTop : '#5c3322';
+      frontCol = plat.kind === 'delayed_collapse' && !plat.evo?.delayedArmed ? theme.platFront : '#2a1612';
+      trimCol = plat.kind === 'hidden_hole' ? '#ff2e4c' : plat.kind === 'delayed_collapse' ? '#f59e0b' : '#f97316';
     } else if (plat.kind === 'moving') {
       topCol = '#3b285c';
       frontCol = '#1c1230';
@@ -1133,10 +1169,26 @@ function draw25DPlatform(
       topCol = '#3e1f5e';
       frontCol = '#1f0e33';
       trimCol = '#e879f9';
-    } else if (plat.kind === 'temp_safe') {
-      topCol = '#1b4752';
-      frontCol = '#0d262c';
-      trimCol = '#22d3ee';
+    } else if (plat.kind === 'temp_safe' || plat.kind === 'vanishing_bridge') {
+      topCol = plat.kind === 'vanishing_bridge' ? '#134e4a' : '#1b4752';
+      frontCol = plat.kind === 'vanishing_bridge' ? '#042f2e' : '#0d262c';
+      trimCol = plat.kind === 'vanishing_bridge' ? '#2dd4bf' : '#22d3ee';
+    } else if (plat.kind === 'phantom_floor' && plat.revealed) {
+      topCol = '#4c1d95';
+      frontCol = '#2e1065';
+      trimCol = '#c084fc';
+    } else if (plat.kind === 'mimic_platform' && plat.evo?.mimicTriggered) {
+      topCol = '#881337';
+      frontCol = '#4c0519';
+      trimCol = '#fb7185';
+    } else if (plat.kind === 'elastic_floor') {
+      topCol = '#065f46';
+      frontCol = '#022c22';
+      trimCol = '#facc15';
+    } else if (plat.kind === 'morphing_wall') {
+      topCol = '#7c2d12';
+      frontCol = '#431407';
+      trimCol = '#fb923c';
     } else if (plat.kind === 'invisible_block') {
       topCol = '#4f1b2a';
       frontCol = '#280d15';
@@ -1190,20 +1242,23 @@ function draw25DPlatform(
     ctx.stroke();
   }
 
-  // Cracks
+  // Cracks (real or deceptive_anim visual-only warning)
+  const fakeCrackWarn = Boolean(illusionTransform?.deceptiveCrumbleWarning);
   const showCracks =
-    !isDisguisedIdle &&
-    ((plat.kind === 'crumble' && !plat.disguised) || plat.crumbling || (plat.kind === 'solid' && w > 120));
+    (!isDisguisedIdle &&
+      ((plat.kind === 'crumble' && !plat.disguised) || plat.crumbling || (plat.kind === 'solid' && w > 120))) ||
+    fakeCrackWarn;
   if (showCracks) {
-    ctx.strokeStyle = plat.crumbling
-      ? `rgba(255, 90, 50, ${0.72 + Math.sin(time * 32) * 0.28})`
-      : theme.platCrack;
-    ctx.lineWidth = plat.crumbling ? 2.1 : 1;
+    ctx.strokeStyle =
+      plat.crumbling || fakeCrackWarn
+        ? `rgba(255, 90, 50, ${0.72 + Math.sin(time * 32) * 0.28})`
+        : theme.platCrack;
+    ctx.lineWidth = plat.crumbling || fakeCrackWarn ? 2.1 : 1;
     ctx.beginPath();
     ctx.moveTo(x + w * 0.32, y);
     ctx.lineTo(x + w * 0.38, y + Math.min(h, 14));
     ctx.lineTo(x + w * 0.29, y + Math.min(h, 22));
-    if (plat.crumbling) {
+    if (plat.crumbling || fakeCrackWarn) {
       ctx.moveTo(x + w * 0.66, y);
       ctx.lineTo(x + w * 0.61, y + Math.min(h, 13));
       ctx.lineTo(x + w * 0.69, y + Math.min(h, 20));
@@ -1236,11 +1291,33 @@ function draw25DPlatform(
     }
   }
 
-  // Temp safe progress bar along bottom edge
-  if (plat.kind === 'temp_safe' && plat.phaseFraction !== undefined) {
+  // Temp safe & Vanishing Bridge progress bar along bottom edge
+  if ((plat.kind === 'temp_safe' || plat.kind === 'vanishing_bridge') && plat.phaseFraction !== undefined) {
     const rem = Math.max(0, 1 - plat.phaseFraction);
-    ctx.fillStyle = '#22d3ee';
-    ctx.fillRect(x + 4, y + h - 4, (w - 8) * rem, 2);
+    ctx.fillStyle = plat.kind === 'vanishing_bridge' ? '#2dd4bf' : '#22d3ee';
+    ctx.fillRect(x + 4, y + h - 4, (w - 8) * rem, 2.5);
+  }
+
+  // Evolved trap accents: Mimic eyes/fangs, Morphing Wall hazard stripes, Elastic spring coils
+  if (plat.kind === 'mimic_platform' && plat.evo?.mimicTriggered) {
+    const eyeY = y + Math.min(8, h * 0.45);
+    ctx.fillStyle = '#fde047';
+    ctx.fillRect(x + w * 0.34 - 3, eyeY, 5, 3);
+    ctx.fillRect(x + w * 0.66 - 2, eyeY, 5, 3);
+    ctx.fillStyle = '#fff1f2';
+    for (let tx = x + 6; tx < x + w - 8; tx += 10) {
+      ctx.beginPath();
+      ctx.moveTo(tx, y + h);
+      ctx.lineTo(tx + 4, y + h - 5);
+      ctx.lineTo(tx + 8, y + h);
+      ctx.closePath();
+      ctx.fill();
+    }
+  } else if (plat.kind === 'morphing_wall') {
+    ctx.fillStyle = 'rgba(251, 146, 60, 0.38)';
+    for (let sy = y + 6; sy < y + h - 8; sy += 14) {
+      ctx.fillRect(x + 3, sy, Math.max(4, w - 6), 4);
+    }
   }
 
   // Secret gold glint
@@ -1266,11 +1343,11 @@ function draw25DPlatform(
   if (plat.physics?.physicsVariant === 'slippery') {
     ctx.fillStyle = 'rgba(224, 242, 254, 0.42)';
     ctx.fillRect(x + 4, y + 1, Math.max(4, w - 8), 2);
-  } else if (plat.physics?.physicsVariant === 'bouncy') {
-    const bounceLift = plat.physics.bounceAnimTimer > 0 ? Math.sin(plat.physics.bounceAnimTimer * 28) * 3 : 0;
+  } else if (plat.physics?.physicsVariant === 'bouncy' || plat.kind === 'elastic_floor') {
+    const bounceLift = plat.physics && plat.physics.bounceAnimTimer > 0 ? Math.sin(plat.physics.bounceAnimTimer * 28) * 4 : 0;
     ctx.fillStyle = '#facc15';
     const mid = x + w / 2;
-    ctx.fillRect(mid - 16, y - 2 - bounceLift, 32, 3);
+    ctx.fillRect(mid - 18, y - 2 - bounceLift, 36, 3);
   }
 
   if (plat.revealFlash > 0) {
@@ -1762,16 +1839,49 @@ function drawPlayerCharacter(
   time: number,
   allowBloom: boolean
 ): void {
+  const worldScale = player.worldScale ?? player.h / 32;
   const cx = player.x + player.w / 2;
-  const bottomY = player.gravityScale > 0 ? player.y + player.h : player.y;
+  const bottomY = player.gravityScale >= 0 ? player.y + player.h : player.y;
   const lean = (player.vx / 270) * 0.14;
+
+  // Fake-morph pre-transformation wobble + ring telegraph
+  let morphScaleX = 1;
+  let morphScaleY = 1;
+  if (player.morphTelegraph) {
+    const osc = Math.sin(player.morphPulsePhase ?? time * 26);
+    morphScaleX = 1 + osc * 0.24;
+    morphScaleY = 1 - osc * 0.22;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(232, 121, 249, 0.72)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(
+      cx,
+      player.y + player.h * 0.5,
+      player.w * (0.85 + Math.abs(osc) * 0.28),
+      player.h * (0.68 + Math.abs(osc) * 0.18),
+      0,
+      0,
+      Math.PI * 2
+    );
+    ctx.stroke();
+    ctx.restore();
+  }
 
   // Grounded contact shadow for crisp spatial grounding
   if (player.onGround && player.animState !== 'defeat') {
     ctx.save();
     ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
     ctx.beginPath();
-    ctx.ellipse(cx, bottomY + 1, 11 * player.scaleX, 2.5, 0, 0, Math.PI * 2);
+    ctx.ellipse(
+      cx,
+      bottomY + 1,
+      11 * player.scaleX * worldScale,
+      Math.max(1.8, 2.5 * Math.min(1.6, worldScale)),
+      0,
+      0,
+      Math.PI * 2
+    );
     ctx.fill();
     ctx.restore();
   }
@@ -1783,17 +1893,18 @@ function drawPlayerCharacter(
     facing: player.facing,
     animState: player.animState,
     runCycle: player.runCycle,
-    scaleX: player.scaleX,
-    scaleY: player.scaleY,
+    scaleX: player.scaleX * worldScale * morphScaleX,
+    scaleY: player.scaleY * worldScale * morphScaleY,
     gravityScale: player.gravityScale,
     leanAngle: lean,
     controlsReversed: player.controlsReversed,
     allowBloom,
     scarfPoints: player.scarfPoints,
     deathTimer: player.deathAnimTimer,
-    isSurprised: player.isSurprised,
+    isSurprised: player.isSurprised || Boolean(player.morphTelegraph),
     victoryStyle: player.victoryStyle,
     victoryTime: player.victoryTime,
+    worldScale,
   });
 }
 
@@ -1902,23 +2013,35 @@ function drawDuplicateGhostPlatform(
 
 function drawFalseVisualExit(
   ctx: CanvasRenderingContext2D,
-  fe: { x: number; y: number; w: number; h: number; dissolveAlpha: number },
+  fe: { x: number; y: number; w: number; h: number; dissolveAlpha: number; isFakeFinishRibbon?: boolean },
   time: number
 ): void {
   ctx.save();
-  ctx.globalAlpha = fe.dissolveAlpha * 0.85;
+  ctx.globalAlpha = fe.dissolveAlpha * 0.88;
   const cx = fe.x + fe.w / 2;
   const cy = fe.y + fe.h / 2;
-  ctx.strokeStyle = '#38bdf8';
-  ctx.lineWidth = 2;
-  ctx.setLineDash([4, 4]);
-  ctx.strokeRect(fe.x, fe.y, fe.w, fe.h);
-  ctx.setLineDash([]);
-  ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
-  ctx.fillRect(fe.x + 2, fe.y + 2, fe.w - 4, fe.h - 4);
+  if (fe.isFakeFinishRibbon) {
+    ctx.strokeStyle = '#facc15';
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(fe.x, fe.y, fe.w, fe.h);
+    ctx.fillStyle = 'rgba(34, 255, 136, 0.2)';
+    ctx.fillRect(fe.x + 2, fe.y + 2, fe.w - 4, fe.h - 4);
+    ctx.font = '800 10px "Hind Siliguri", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fde047';
+    ctx.fillText('VICTORY?', cx, fe.y - 6);
+  } else {
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([4, 4]);
+    ctx.strokeRect(fe.x, fe.y, fe.w, fe.h);
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+    ctx.fillRect(fe.x + 2, fe.y + 2, fe.w - 4, fe.h - 4);
+  }
   ctx.translate(cx, cy);
   ctx.rotate(time * 2.8);
-  ctx.strokeStyle = '#e879f9';
+  ctx.strokeStyle = fe.isFakeFinishRibbon ? '#22ff88' : '#e879f9';
   ctx.beginPath();
   ctx.ellipse(0, 0, 8, 15, 0, 0, Math.PI * 1.4);
   ctx.stroke();
@@ -1988,3 +2111,159 @@ function drawPhysicsObject(
 
   ctx.restore();
 }
+
+function drawTrapEvolutionLayer(
+  ctx: CanvasRenderingContext2D,
+  evo: TrapEvolutionSnapshot,
+  camX: number,
+  camY: number,
+  zoomPadScale: number,
+  time: number,
+  allowBloom: boolean
+): void {
+  // 1. Holographic Clone Decoys (platforms & fake spikes)
+  for (const dec of evo.cloneDecoys) {
+    if (dec.shattered) continue;
+    if (!isInView(dec.x, dec.y, dec.w, dec.h, camX, camY, 120 * zoomPadScale)) continue;
+    ctx.save();
+    ctx.globalAlpha = 0.56 + Math.sin(dec.shimmerPhase + time * 2) * 0.16;
+    if (dec.decoyKind === 'spike') {
+      drawFacetedSpikes(ctx, dec.x, dec.y, dec.w, dec.h, 'up', false, false, 0);
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(dec.x, dec.y, dec.w, dec.h);
+    } else {
+      ctx.fillStyle = 'rgba(30, 41, 59, 0.72)';
+      ctx.fillRect(dec.x, dec.y, dec.w, dec.h);
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.7)';
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(dec.x, dec.y, dec.w, dec.h);
+      ctx.setLineDash([]);
+    }
+    ctx.restore();
+  }
+
+  // 2. Teleport Trap Rune Pads
+  for (const tp of evo.teleportNodes) {
+    if (!isInView(tp.x - 16, tp.y - 24, tp.w + 32, tp.h + 32, camX, camY, 120 * zoomPadScale)) continue;
+    const ready = tp.cooldown <= 0 && tp.usesLeft > 0;
+    const cx = tp.x + tp.w / 2;
+    ctx.save();
+    ctx.fillStyle = ready ? '#0e7490' : '#334155';
+    ctx.fillRect(tp.x, tp.y, tp.w, tp.h);
+    ctx.strokeStyle = ready ? '#22d3ee' : '#64748b';
+    ctx.lineWidth = 1.8;
+    ctx.strokeRect(tp.x, tp.y, tp.w, tp.h);
+    if (ready) {
+      if (allowBloom) {
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.fillStyle = 'rgba(34, 211, 238, 0.25)';
+        ctx.beginPath();
+        ctx.ellipse(cx, tp.y - 4, tp.w * 0.65, 10, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalCompositeOperation = 'source-over';
+      }
+      ctx.strokeStyle = 'rgba(168, 85, 247, 0.72)';
+      ctx.beginPath();
+      ctx.arc(cx, tp.y - 6 - Math.sin(time * 5) * 2, 6, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // 3. Gravity Switch Trap Prisms
+  for (const gs of evo.gravitySwitchNodes) {
+    if (!isInView(gs.x, gs.y, gs.w, gs.h, camX, camY, 120 * zoomPadScale)) continue;
+    const cx = gs.x + gs.w / 2;
+    const cy = gs.y + gs.h / 2;
+    const activeCol = gs.activeFlipTimer > 0 ? '#facc15' : gs.cooldown > 0 ? '#64748b' : '#22ff88';
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(gs.pulsePhase * 0.45);
+    ctx.strokeStyle = activeCol;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(-11, -11, 22, 22);
+    ctx.fillStyle = activeCol;
+    ctx.globalAlpha = 0.28;
+    ctx.fillRect(-9, -9, 18, 18);
+    ctx.globalAlpha = 1;
+    ctx.font = '700 13px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('⇅', 0, 1);
+    ctx.restore();
+  }
+
+  // 4. Fake Exit Trap Portals
+  for (const fe of evo.fakeExitNodes) {
+    if (!isInView(fe.x, fe.y, fe.w, fe.h, camX, camY, 140 * zoomPadScale)) continue;
+    const cx = fe.x + fe.w / 2;
+    const cy = fe.y + fe.h / 2;
+    const borderCol = fe.triggered ? '#ff2e4c' : '#22ff88';
+    ctx.save();
+    if (allowBloom) {
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.fillStyle = fe.triggered ? 'rgba(255, 46, 76, 0.28)' : 'rgba(34, 255, 136, 0.26)';
+      ctx.beginPath();
+      ctx.arc(cx, cy, 34, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalCompositeOperation = 'source-over';
+    }
+    ctx.fillStyle = '#18181b';
+    ctx.fillRect(fe.x - 4, fe.y - 4, fe.w + 8, fe.h + 4);
+    ctx.strokeStyle = borderCol;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(fe.x, fe.y, fe.w, fe.h);
+    ctx.translate(cx, cy);
+    ctx.rotate(time * (fe.triggered ? -6 : 2.5));
+    ctx.strokeStyle = borderCol;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 9, 16, 0, 0, Math.PI * 1.45);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 5. Shadow Trap Stalker & Warning Reticle
+  if (evo.shadowTrap.enabled) {
+    const sh = evo.shadowTrap;
+    if (isInView(sh.x - 40, sh.y - 40, 80, 80, camX, camY, 220)) {
+      ctx.save();
+      if (sh.state === 'locking' || sh.state === 'striking') {
+        ctx.strokeStyle = sh.state === 'striking' ? '#ff2e4c' : '#a855f7';
+        ctx.lineWidth = sh.state === 'striking' ? 3.5 : 2;
+        ctx.setLineDash(sh.state === 'locking' ? [5, 4] : []);
+        ctx.beginPath();
+        ctx.arc(sh.targetX, sh.targetY, sh.strikeRadius, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle =
+          sh.state === 'striking' ? 'rgba(255, 46, 76, 0.32)' : 'rgba(168, 85, 247, 0.14)';
+        ctx.fill();
+      }
+
+      // Dark umbral cloak + piercing glowing eyes
+      const sway = Math.sin(sh.eyePulse) * 2.5;
+      ctx.fillStyle = 'rgba(15, 10, 26, 0.88)';
+      ctx.beginPath();
+      ctx.arc(sh.x, sh.y + sway, 14, Math.PI, 0);
+      ctx.lineTo(sh.x + 15, sh.y + 16 + sway);
+      ctx.lineTo(sh.x + 6, sh.y + 11 + sway);
+      ctx.lineTo(sh.x, sh.y + 17 + sway);
+      ctx.lineTo(sh.x - 6, sh.y + 11 + sway);
+      ctx.lineTo(sh.x - 15, sh.y + 16 + sway);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = sh.state === 'striking' ? '#ff2e4c' : '#9333ea';
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+
+      // Crimson-glowing eyes
+      ctx.fillStyle = sh.state === 'locking' || sh.state === 'striking' ? '#ff2e4c' : '#e879f9';
+      ctx.fillRect(sh.x - 6, sh.y - 2 + sway, 4, 2.5);
+      ctx.fillRect(sh.x + 2, sh.y - 2 + sway, 4, 2.5);
+      ctx.restore();
+    }
+  }
+}
+

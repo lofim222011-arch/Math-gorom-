@@ -148,6 +148,7 @@ export class VictoryTrollAI {
         language: opts.voiceLanguage,
         volume: opts.voiceVolume,
         muted: false,
+        fallbackAssetId: generated.suggestedVoiceAssetId,
         signal,
       });
     } else {

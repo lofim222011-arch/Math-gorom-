@@ -97,6 +97,10 @@ jobs:
             npx cap add android
           fi
           npx cap sync android
+          if [ -d "offline-assets/models" ]; then
+            mkdir -p android/app/src/main/assets/models
+            cp -rf offline-assets/models/* android/app/src/main/assets/models/ || true
+          fi
           printf "sdk.dir=%s\n" "$ANDROID_HOME" > android/local.properties
           echo "=== Generated android/local.properties ==="
           cat android/local.properties
@@ -107,6 +111,7 @@ jobs:
           if ! grep -q 'android:screenOrientation' "$MANIFEST"; then
             sed -i 's/<activity/<activity android:screenOrientation="sensorLandscape"/' "$MANIFEST"
           fi
+          sed -i '/android\.permission\.RECORD_AUDIO/d' "$MANIFEST"
           python3 -c "import xml.etree.ElementTree as ET; ET.parse('$MANIFEST')"
 
           ICON_BG="android/app/src/main/res/values/ic_launcher_background.xml"

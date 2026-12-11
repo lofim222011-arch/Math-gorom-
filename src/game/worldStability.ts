@@ -224,7 +224,13 @@ export class WorldMapVisibilityManager {
   syncDynamicChunkBounds<T extends ManagedPlatformBounds>(platforms: T[], hazards: ManagedHazardBounds[]): void {
     let essentialActive = 0;
     for (const p of platforms) {
-      if (p.kind === 'moving' || p.kind === 'rotating' || p.kind === 'teleport') {
+      if (
+        p.kind === 'moving' ||
+        p.kind === 'rotating' ||
+        p.kind === 'teleport' ||
+        p.kind === 'morphing_wall' ||
+        p.kind === 'mimic_platform'
+      ) {
         const span = computePlatformChunkSpan(p);
         p.chunkMin = span.chunkMin;
         p.chunkMax = span.chunkMax;

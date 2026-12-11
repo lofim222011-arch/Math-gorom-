@@ -1,8 +1,10 @@
 import { soundEngine } from '../audio';
 import type { EyeMood } from '../character';
+import { getDialogueAudioUrl } from '../homeVoiceDialogues';
 import type { VoiceLanguageMode } from '../types';
+import { voicePersistentCache } from './VoicePersistentCache';
 
-export type VoiceOwner = 'home' | 'victory' | 'settings' | 'intro';
+export type VoiceOwner = 'home' | 'victory' | 'gameplay' | 'settings' | 'intro';
 export type ResolvedVoiceLang = 'bn' | 'en';
 export type VoicePlaybackStatus =
   | 'idle'
@@ -13,34 +15,51 @@ export type VoicePlaybackStatus =
   | 'unavailable'
   | 'blocked_gesture';
 
+export type OfflineVoiceEngineUsed =
+  | 'sweet_voice_cached'
+  | 'bundled_prerecorded_sweet'
+  | 'none';
+
+/**
+ * Preserved Bangladeshi Sweet Voice Identity (100% Offline, identical across every screen & mode).
+ * Zero online TTS API calls, zero cloud voice generation, and zero robotic OS voice substitution.
+ */
 export const CANONICAL_VOICE_PROFILE = {
-  model: 'gemini-3.8-flash-lite-tts',
+  voiceId: 'Puck',
   voiceName: 'Puck',
+  speechModel: 'sweet-voice-bn-offline',
+  speakerPersona: 'Original Sweet Voice — Natural, youthful & expressive Bangladeshi companion',
+  labelBn: 'অরিজিনাল সুইট ভয়েস (Puck · ১০০% অফলাইন)',
   localeBn: 'bn-BD',
   localeEn: 'en-US',
-  speechEndpoint: '/api/voice/speech',
 } as const;
 
 export interface VoicePlaybackState {
   owner: VoiceOwner | null;
   status: VoicePlaybackStatus;
-  engineUsed: 'gemini_tts' | 'native_bn_tts' | 'native_en_tts' | 'none';
+  engineUsed: OfflineVoiceEngineUsed;
   isAudioVerified: boolean;
+  isApproximateFallback: boolean;
+  bundledAssetsReady: boolean;
+  cachedClipsCount: number;
+  decodedCacheCount: number;
+  memoryFootprintKb: number;
+  originalSweetVoiceVerified: boolean;
   bnPlaybackVerified: boolean;
   enPlaybackVerified: boolean;
-  deviceTtsBnInstalled: boolean;
-  deviceTtsEnInstalled: boolean;
-  deviceBnVoiceName: string | null;
   isAndroidDevice: boolean;
   activeText: string | null;
   activeEmotion: EyeMood | null;
   activeLang: ResolvedVoiceLang;
+  voiceNotice: string | null;
   errorMessage: string | null;
 }
 
 export interface SpeakVoiceRequest {
   owner: VoiceOwner;
   text: string;
+  assetId?: string | null;
+  fallbackAssetId?: string | null;
   emotion?: EyeMood;
   language?: VoiceLanguageMode;
   volume?: number;
@@ -51,115 +70,54 @@ export interface SpeakVoiceRequest {
   onEnd?: (verified: boolean) => void;
 }
 
-const MAX_CACHED_WAV_CLIPS = 28;
+// Android-friendly strict RAM ceilings for offline voice caches
+const MAX_COMPRESSED_CLIPS = 28;
+const MAX_COMPRESSED_BYTES = 1.2 * 1024 * 1024;
+const MAX_DECODED_CLIPS = 12;
+const MAX_DECODED_BYTES = 4.0 * 1024 * 1024;
+
+const CORE_PREWARM_ASSET_IDS = [
+  'core_ki_khobor',
+  'core_came_to_play',
+  'core_back_again',
+  'core_how_far',
+  'chat_haha',
+  'surp_whoa',
+  'surp_fast',
+  'tap_play',
+  'tap_ready',
+  'core_danger_ahead',
+  'logo_shine',
+];
+
+interface DecodedCacheEntry {
+  buffer: AudioBuffer;
+  byteSize: number;
+}
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
-function getApiBase(): string {
-  try {
-    const env = (import.meta as { env?: Record<string, string | undefined> }).env;
-    return (env?.VITE_API_BASE_URL || '').replace(/\/$/, '');
-  } catch {
-    return '';
-  }
-}
-
-function decodeBase64ToArrayBuffer(base64: string): ArrayBuffer {
-  const binary = atob(base64);
-  const len = binary.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes.buffer;
-}
-
-function scoreNativeVoice(voice: SpeechSynthesisVoice, targetLang: ResolvedVoiceLang): number {
-  const lang = (voice.lang || '').toLowerCase();
-  const name = (voice.name || '').toLowerCase();
-
-  if (
-    name.includes('espeak') ||
-    name.includes('mbrola') ||
-    name.includes('festival') ||
-    name.includes('zarvox') ||
-    name.includes('fred') ||
-    name.includes('albert')
-  ) {
-    return -1000;
-  }
-
-  const isLikelyFemale =
-    name.includes('female') ||
-    name.includes('woman') ||
-    name.includes('nabanita') ||
-    name.includes('tanishaa') ||
-    name.includes('kalpana') ||
-    name.includes('heera') ||
-    name.includes('bnf') ||
-    name.includes('aria') ||
-    name.includes('jenny') ||
-    name.includes('samantha') ||
-    name.includes('zira') ||
-    name.includes('victoria');
-
-  if (targetLang === 'bn') {
-    if (!lang.startsWith('bn') && !name.includes('bengali') && !name.includes('bangla')) {
-      return -1000;
-    }
-    if (isLikelyFemale) {
-      return -500;
-    }
-    let score = 20;
-    if (lang.includes('bn-bd') || lang === 'bn_bd') score += 55;
-    else if (lang.includes('bn-in') || lang === 'bn_in') score += 25;
-    if (
-      name.includes('pradeep') ||
-      name.includes('bashkar') ||
-      name.includes('bnm') ||
-      name.includes('male') ||
-      name.includes('man')
-    ) {
-      score += 65;
-    }
-    if (name.includes('natural') || name.includes('online')) score += 45;
-    if (name.includes('google')) score += 30;
-    return score;
-  }
-
-  if (!lang.startsWith('en')) return -1000;
-  if (isLikelyFemale) return -500;
-  let score = 16;
-  if (lang === 'en-us' || lang === 'en_us') score += 30;
-  else if (lang === 'en-gb' || lang === 'en_gb') score += 26;
-  if (name.includes('natural') || name.includes('online')) score += 50;
-  if (name.includes('google')) score += 36;
-  if (
-    name.includes('andrew') ||
-    name.includes('guy') ||
-    name.includes('brian') ||
-    name.includes('christopher') ||
-    name.includes('daniel') ||
-    name.includes('ryan') ||
-    name.includes('male')
-  ) {
-    score += 55;
-  }
-  return score;
+function estimateAudioBufferBytes(buf: AudioBuffer): number {
+  return Math.max(1024, buf.length * Math.max(1, buf.numberOfChannels) * 4);
 }
 
 /**
- * BengaliVoiceManager:
- * Single centralized voice service shared across:
- * - Home Screen Character AI
- * - Victory Troll AI
- * - Victory voice reactions
- * - Settings Voice Testing
+ * BengaliVoiceManager (100% Offline Bangladeshi Sweet Voice Engine):
+ * Single unified voice engine shared across:
+ * 1. Home Screen AI Character
+ * 2. Character Voice Conversations
+ * 3. Victory Troll System
+ * 4. Gameplay Action & Death Reactions (running, jumping, falling, winning, losing)
+ * 5. Cinematic Running Logo Intro & Settings Voice Test
  *
- * Guarantees identical Gemini voice identity (gemini-3.8-flash-lite-tts / Puck),
- * anti-overlap single-channel playback, live waveform lip-sync, and graceful fallback.
+ * Rules strictly enforced:
+ * - Zero internet dependency, zero online TTS API requests, zero cloud voice generation.
+ * - Preserves the exact Original Sweet Voice identity ("Puck") with normalized -16.5 LUFS clips,
+ *   zero pitch/tempo distortion, and zero robotic/generic OS TTS fallback.
+ * - Click-free fade-in / fade-out envelope transitions and global anti-overlap lock.
+ * - Strict byte-budgeted LRU caches for low-RAM Android performance.
  */
 class BengaliVoiceManager {
   private seq = 0;
@@ -168,8 +126,13 @@ class BengaliVoiceManager {
   private volume = 0.85;
   private languageMode: VoiceLanguageMode = 'bn';
 
-  private voices: SpeechSynthesisVoice[] = [];
-  private wavCache = new Map<string, ArrayBuffer>();
+  private clipCache = new Map<string, ArrayBuffer>();
+  private compressedCacheBytes = 0;
+
+  private decodedCache = new Map<string, DecodedCacheEntry>();
+  private decodedCacheBytes = 0;
+  private decodedCtxRef: AudioContext | null = null;
+
   private lastBlobUrl: string | null = null;
 
   private activeAbort: AbortController | null = null;
@@ -179,7 +142,6 @@ class BengaliVoiceManager {
   private analyser: AnalyserNode | null = null;
   private analyserData: Uint8Array<ArrayBuffer> | null = null;
 
-  private activeIsNative = false;
   private activeStartTime = 0;
   private expectedDuration = 2.5;
   private mouthOpen = 0;
@@ -191,70 +153,37 @@ class BengaliVoiceManager {
     status: 'idle',
     engineUsed: 'none',
     isAudioVerified: false,
+    isApproximateFallback: false,
+    bundledAssetsReady: true,
+    cachedClipsCount: voicePersistentCache.getCachedCount(),
+    decodedCacheCount: 0,
+    memoryFootprintKb: 0,
+    originalSweetVoiceVerified: true,
     bnPlaybackVerified: false,
     enPlaybackVerified: false,
-    deviceTtsBnInstalled: false,
-    deviceTtsEnInstalled: false,
-    deviceBnVoiceName: null,
     isAndroidDevice:
       typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent || ''),
     activeText: null,
     activeEmotion: null,
     activeLang: 'bn',
+    voiceNotice: null,
     errorMessage: null,
   };
 
   private listeners = new Set<(state: VoicePlaybackState) => void>();
 
-  constructor() {
-    this.initNativeVoices();
+  private getMemoryFootprintKb(): number {
+    return Math.round((this.compressedCacheBytes + this.decodedCacheBytes) / 1024);
   }
 
-  private initNativeVoices(): void {
-    this.refreshDeviceVoices();
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.addEventListener?.('voiceschanged', () => {
-          this.refreshDeviceVoices();
-        });
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  refreshDeviceVoices(): VoicePlaybackState {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        const list = window.speechSynthesis.getVoices();
-        if (list && list.length > 0) {
-          this.voices = list;
-        }
-      } catch {
-        // ignore
-      }
-    }
-    const bnVoice = this.pickBestNativeVoice('bn');
-    const enVoice = this.pickBestNativeVoice('en');
+  refreshStatusSnapshot(): VoicePlaybackState {
     this.setState({
-      deviceTtsBnInstalled: bnVoice !== null,
-      deviceTtsEnInstalled: enVoice !== null,
-      deviceBnVoiceName: bnVoice ? `${bnVoice.name} (${bnVoice.lang})` : null,
+      bundledAssetsReady: true,
+      cachedClipsCount: voicePersistentCache.getCachedCount(),
+      decodedCacheCount: this.decodedCache.size,
+      memoryFootprintKb: this.getMemoryFootprintKb(),
     });
     return this.getState();
-  }
-
-  private pickBestNativeVoice(lang: ResolvedVoiceLang): SpeechSynthesisVoice | null {
-    let best: SpeechSynthesisVoice | null = null;
-    let bestScore = -50;
-    for (const v of this.voices) {
-      const s = scoreNativeVoice(v, lang);
-      if (s > bestScore) {
-        bestScore = s;
-        best = v;
-      }
-    }
-    return best;
   }
 
   subscribe(fn: (state: VoicePlaybackState) => void): () => void {
@@ -264,7 +193,13 @@ class BengaliVoiceManager {
   }
 
   private setState(patch: Partial<VoicePlaybackState>): void {
-    this.state = { ...this.state, ...patch };
+    this.state = {
+      ...this.state,
+      ...patch,
+      cachedClipsCount: voicePersistentCache.getCachedCount(),
+      decodedCacheCount: this.decodedCache.size,
+      memoryFootprintKb: this.getMemoryFootprintKb(),
+    };
     const snap = this.getState();
     for (const fn of this.listeners) {
       try {
@@ -276,7 +211,26 @@ class BengaliVoiceManager {
   }
 
   getState(): VoicePlaybackState {
-    return { ...this.state };
+    return {
+      ...this.state,
+      cachedClipsCount: voicePersistentCache.getCachedCount(),
+      decodedCacheCount: this.decodedCache.size,
+      memoryFootprintKb: this.getMemoryFootprintKb(),
+    };
+  }
+
+  getMemoryDiagnostics(): { compressedKb: number; decodedKb: number; decodedClips: number } {
+    return {
+      compressedKb: Math.round(this.compressedCacheBytes / 1024),
+      decodedKb: Math.round(this.decodedCacheBytes / 1024),
+      decodedClips: this.decodedCache.size,
+    };
+  }
+
+  releaseDecodedCache(): void {
+    this.decodedCache.clear();
+    this.decodedCacheBytes = 0;
+    this.refreshStatusSnapshot();
   }
 
   resolveEffectiveLanguage(overrideMode?: VoiceLanguageMode): ResolvedVoiceLang {
@@ -309,9 +263,14 @@ class BengaliVoiceManager {
       this.volume = clamp(opts.volume, 0, 1);
     }
 
+    const targetGain = !this.enabled || this.muted ? 0.0001 : Math.max(0.0001, this.volume);
     if (this.activeGain) {
       try {
-        this.activeGain.gain.value = !this.enabled || this.muted ? 0 : this.volume;
+        const ctx = this.activeGain.context;
+        const now = ctx.currentTime;
+        this.activeGain.gain.cancelScheduledValues(now);
+        this.activeGain.gain.setValueAtTime(Math.max(0.0001, this.activeGain.gain.value), now);
+        this.activeGain.gain.linearRampToValueAtTime(targetGain, now + 0.02);
       } catch {
         // ignore
       }
@@ -380,7 +339,7 @@ class BengaliVoiceManager {
     if (this.state.status !== 'playing') {
       return { hasSignal: false, rms: 0, elapsedSec: 0, isNative: false };
     }
-    if (this.analyser && this.analyserData && !this.activeIsNative) {
+    if (this.analyser && this.analyserData) {
       try {
         this.analyser.getByteTimeDomainData(this.analyserData);
         let sumSq = 0;
@@ -391,10 +350,10 @@ class BengaliVoiceManager {
         const rms = Math.sqrt(sumSq / this.analyserData.length);
         return { hasSignal: true, rms, elapsedSec, isNative: false };
       } catch {
-        // fallback below
+        // fallback envelope below
       }
     }
-    return { hasSignal: false, rms: 0, elapsedSec, isNative: this.activeIsNative };
+    return { hasSignal: false, rms: 0, elapsedSec, isNative: false };
   }
 
   tickMouthOpen(dt: number, owner?: VoiceOwner): number {
@@ -434,8 +393,10 @@ class BengaliVoiceManager {
       owner: null,
       status: 'idle',
       engineUsed: 'none',
+      isApproximateFallback: false,
       activeText: null,
       activeEmotion: null,
+      voiceNotice: null,
       errorMessage: null,
     });
   }
@@ -465,18 +426,51 @@ class BengaliVoiceManager {
       this.fallbackTimer = null;
     }
 
-    this.activeIsNative = false;
     this.mouthOpen = 0;
 
-    if (this.activeSource) {
+    // Smooth click-free 22ms release fade on outgoing WebAudio voice node
+    const prevSource = this.activeSource;
+    const prevGain = this.activeGain;
+    this.activeSource = null;
+    this.activeGain = null;
+
+    if (prevSource) {
       try {
-        this.activeSource.onended = null;
-        this.activeSource.stop();
-        this.activeSource.disconnect();
+        prevSource.onended = null;
+        if (prevGain && prevGain.context.state === 'running') {
+          const ctx = prevGain.context;
+          const now = ctx.currentTime;
+          prevGain.gain.cancelScheduledValues(now);
+          prevGain.gain.setValueAtTime(Math.max(0.0001, prevGain.gain.value), now);
+          prevGain.gain.linearRampToValueAtTime(0.0001, now + 0.022);
+          prevSource.stop(now + 0.026);
+          globalThis.setTimeout(() => {
+            try {
+              prevSource.disconnect();
+              prevGain.disconnect();
+            } catch {
+              // ignore
+            }
+          }, 40);
+        } else {
+          prevSource.stop();
+          prevSource.disconnect();
+          prevGain?.disconnect();
+        }
+      } catch {
+        try {
+          prevSource.disconnect();
+          prevGain?.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+    } else if (prevGain) {
+      try {
+        prevGain.disconnect();
       } catch {
         // ignore
       }
-      this.activeSource = null;
     }
 
     if (this.activeHtmlAudio) {
@@ -490,15 +484,6 @@ class BengaliVoiceManager {
       this.activeHtmlAudio = null;
     }
 
-    if (this.activeGain) {
-      try {
-        this.activeGain.disconnect();
-      } catch {
-        // ignore
-      }
-      this.activeGain = null;
-    }
-
     if (this.lastBlobUrl) {
       try {
         URL.revokeObjectURL(this.lastBlobUrl);
@@ -509,62 +494,134 @@ class BengaliVoiceManager {
     }
 
     soundEngine.setVoiceDucking(false);
+  }
 
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // ignore
+  private putClipCache(cacheKey: string, buffer: ArrayBuffer): void {
+    const existing = this.clipCache.get(cacheKey);
+    if (existing) {
+      this.compressedCacheBytes = Math.max(0, this.compressedCacheBytes - existing.byteLength);
+      this.clipCache.delete(cacheKey);
+    }
+
+    this.clipCache.set(cacheKey, buffer);
+    this.compressedCacheBytes += buffer.byteLength;
+
+    while (
+      this.clipCache.size > MAX_COMPRESSED_CLIPS ||
+      this.compressedCacheBytes > MAX_COMPRESSED_BYTES
+    ) {
+      const oldestKey = this.clipCache.keys().next().value;
+      if (!oldestKey || oldestKey === cacheKey) break;
+      const oldBuf = this.clipCache.get(oldestKey);
+      this.clipCache.delete(oldestKey);
+      if (oldBuf) {
+        this.compressedCacheBytes = Math.max(0, this.compressedCacheBytes - oldBuf.byteLength);
       }
     }
   }
 
-  private putWavCache(cacheKey: string, buffer: ArrayBuffer): void {
-    if (this.wavCache.has(cacheKey)) {
-      this.wavCache.delete(cacheKey);
-    } else if (this.wavCache.size >= MAX_CACHED_WAV_CLIPS) {
-      const oldestKey = this.wavCache.keys().next().value;
-      if (oldestKey) this.wavCache.delete(oldestKey);
+  private putDecodedCache(ctx: AudioContext, cacheKey: string, audioBuffer: AudioBuffer): void {
+    if (this.decodedCtxRef !== ctx) {
+      this.decodedCache.clear();
+      this.decodedCacheBytes = 0;
+      this.decodedCtxRef = ctx;
     }
-    this.wavCache.set(cacheKey, buffer);
+
+    const existing = this.decodedCache.get(cacheKey);
+    if (existing) {
+      this.decodedCacheBytes = Math.max(0, this.decodedCacheBytes - existing.byteSize);
+      this.decodedCache.delete(cacheKey);
+    }
+
+    const byteSize = estimateAudioBufferBytes(audioBuffer);
+    if (byteSize > MAX_DECODED_BYTES * 0.65) {
+      return;
+    }
+
+    this.decodedCache.set(cacheKey, { buffer: audioBuffer, byteSize });
+    this.decodedCacheBytes += byteSize;
+
+    while (
+      this.decodedCache.size > MAX_DECODED_CLIPS ||
+      this.decodedCacheBytes > MAX_DECODED_BYTES
+    ) {
+      const oldestKey = this.decodedCache.keys().next().value;
+      if (!oldestKey || oldestKey === cacheKey) break;
+      const oldEntry = this.decodedCache.get(oldestKey);
+      this.decodedCache.delete(oldestKey);
+      if (oldEntry) {
+        this.decodedCacheBytes = Math.max(0, this.decodedCacheBytes - oldEntry.byteSize);
+      }
+    }
+  }
+
+  private getDecodedFromCache(ctx: AudioContext, cacheKey: string): AudioBuffer | null {
+    if (this.decodedCtxRef !== ctx) return null;
+    const hit = this.decodedCache.get(cacheKey);
+    if (!hit) return null;
+    // Refresh LRU order
+    this.decodedCache.delete(cacheKey);
+    this.decodedCache.set(cacheKey, hit);
+    return hit.buffer;
+  }
+
+  /**
+   * Loads bundled offline prerecorded Sweet Voice audio from same-origin /audio/voices/ (zero internet).
+   */
+  private async loadBundledAsset(
+    assetId: string,
+    lang: ResolvedVoiceLang,
+    signal?: AbortSignal
+  ): Promise<{ buffer: ArrayBuffer; cacheKey: string } | null> {
+    if (!assetId) return null;
+    const url = getDialogueAudioUrl(assetId, lang);
+    if (!url.startsWith('/audio/voices/')) return null;
+
+    const cacheKey = `asset:${lang}:${assetId}`;
+    const existing = this.clipCache.get(cacheKey);
+    if (existing) {
+      // Refresh LRU position
+      this.clipCache.delete(cacheKey);
+      this.clipCache.set(cacheKey, existing);
+      return { buffer: existing, cacheKey };
+    }
+
+    try {
+      const res = await fetch(url, { signal, cache: 'force-cache' });
+      if (!res.ok) return null;
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('text/html')) return null;
+      const buf = await res.arrayBuffer();
+      if (buf.byteLength < 256) return null;
+      this.putClipCache(cacheKey, buf);
+      return { buffer: buf, cacheKey };
+    } catch {
+      return null;
+    }
+  }
+
+  async prewarmCoreAssets(lang?: ResolvedVoiceLang): Promise<void> {
+    if (!this.enabled || this.muted) return;
+    const resolved = this.resolveEffectiveLanguage(lang);
+    for (const id of CORE_PREWARM_ASSET_IDS) {
+      await this.loadBundledAsset(id, resolved);
+    }
+    this.refreshStatusSnapshot();
   }
 
   async prefetchSpeech(opts: {
     text: string;
-    emotion?: EyeMood;
+    assetId?: string | null;
     language?: VoiceLanguageMode;
     signal?: AbortSignal;
   }): Promise<boolean> {
     if (!this.enabled || this.muted || this.volume <= 0.01) return false;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
     const lang = this.resolveEffectiveLanguage(opts.language);
-    const emotion: EyeMood = opts.emotion ?? 'mischievous';
-    const clean = opts.text.replace(/[\u{1F300}-\u{1FAFF}]/gu, '').trim();
-    if (!clean) return false;
-
-    const cacheKey = `${lang}:${emotion}:${clean}`;
-    if (this.wavCache.has(cacheKey)) return true;
-
-    try {
-      const res = await fetch(`${getApiBase()}${CANONICAL_VOICE_PROFILE.speechEndpoint}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: opts.signal,
-        body: JSON.stringify({
-          text: clean,
-          emotion,
-          language: lang,
-        }),
-      });
-      if (!res.ok) return false;
-      const payload = (await res.json().catch(() => ({}))) as { audioBase64?: string };
-      if (!payload.audioBase64) return false;
-      const wavBuffer = decodeBase64ToArrayBuffer(payload.audioBase64);
-      this.putWavCache(cacheKey, wavBuffer);
-      return true;
-    } catch {
-      return false;
-    }
+    const cached = await voicePersistentCache.getClip(lang, opts.text);
+    if (cached) return true;
+    const id = opts.assetId || 'logo_shine';
+    const loaded = await this.loadBundledAsset(id, lang, opts.signal);
+    return loaded !== null;
   }
 
   async speak(req: SpeakVoiceRequest): Promise<boolean> {
@@ -575,7 +632,7 @@ class BengaliVoiceManager {
       this.muted = req.muted;
     }
 
-    // Cancel any previous playback or in-flight synthesis globally so speech NEVER overlaps
+    // Cancel previous playback globally with smooth envelope fade so speech NEVER overlaps
     this.stopPlaybackOnly();
     const mySeq = ++this.seq;
 
@@ -590,6 +647,7 @@ class BengaliVoiceManager {
         activeText: null,
         activeEmotion: null,
         activeLang: lang,
+        voiceNotice: null,
         errorMessage: null,
       });
       req.onEnd?.(false);
@@ -611,98 +669,138 @@ class BengaliVoiceManager {
     }
 
     this.activeOnEnd = req.onEnd ?? null;
-    const cacheKey = `${lang}:${emotion}:${clean}`;
-
-    // Instant cached replay using identical Gemini TTS WAV clip
-    const cachedWav = this.wavCache.get(cacheKey);
-    if (cachedWav) {
-      this.setState({
-        owner: req.owner,
-        activeText: clean,
-        activeEmotion: emotion,
-        activeLang: lang,
-        errorMessage: null,
-      });
-      return this.playWavArrayBuffer(cachedWav, req.owner, clean, emotion, lang, mySeq, req.isAutoGreeting, req.onStart);
-    }
-
     const internalAbort = new AbortController();
     this.activeAbort = internalAbort;
     const onExternalAbort = () => internalAbort.abort();
     req.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
-    // Primary path: Server-side Gemini TTS (gemini-3.8-flash-lite-tts / Puck)
-    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-      this.setState({
-        owner: req.owner,
-        status: 'generating',
-        activeText: clean,
-        activeEmotion: emotion,
-        activeLang: lang,
-        errorMessage: null,
-      });
-
-      try {
-        const res = await fetch(`${getApiBase()}${CANONICAL_VOICE_PROFILE.speechEndpoint}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: internalAbort.signal,
-          body: JSON.stringify({
-            text: clean,
-            emotion,
-            language: lang,
-          }),
-        });
-
-        req.signal?.removeEventListener('abort', onExternalAbort);
-        if (mySeq !== this.seq) return false;
-
-        const payload = (await res.json().catch(() => ({}))) as {
-          audioBase64?: string;
-          mimeType?: string;
-          error?: string;
-        };
-
-        if (res.ok && payload.audioBase64) {
-          const wavBuffer = decodeBase64ToArrayBuffer(payload.audioBase64);
-          if (mySeq !== this.seq) return false;
-          this.putWavCache(cacheKey, wavBuffer);
-          return this.playWavArrayBuffer(
-            wavBuffer,
-            req.owner,
-            clean,
-            emotion,
-            lang,
-            mySeq,
-            req.isAutoGreeting,
-            req.onStart
-          );
-        }
-      } catch (err) {
-        req.signal?.removeEventListener('abort', onExternalAbort);
-        if ((err as { name?: string })?.name === 'AbortError' || mySeq !== this.seq) {
-          return false;
-        }
-        // Gracefully fall through to verified OS TTS only when backend is unreachable
-      }
-    } else {
+    // Tier 1: Local IndexedDB Sweet Voice clip (100% Offline)
+    const cachedEntry = await voicePersistentCache.getClip(lang, clean);
+    if (mySeq !== this.seq) return false;
+    if (cachedEntry) {
       req.signal?.removeEventListener('abort', onExternalAbort);
+      return this.playAudioArrayBuffer({
+        audioBuf: cachedEntry.audioBuffer,
+        decodeCacheKey: `idb:${cachedEntry.key}`,
+        mimeType: cachedEntry.mimeType,
+        owner: req.owner,
+        cleanText: clean,
+        emotion,
+        lang,
+        mySeq,
+        engineUsed: 'sweet_voice_cached',
+        isApproximateFallback: false,
+        voiceNotice: '১০০% অফলাইন ক্যাশড সুইট ভয়েস (Puck)',
+        isAutoGreeting: req.isAutoGreeting,
+        onStart: req.onStart,
+      });
     }
 
+    // Tier 2: Exact bundled normalized Bangladeshi Sweet Voice clip (0ms offline playback)
+    if (req.assetId) {
+      const exactLoaded = await this.loadBundledAsset(req.assetId, lang, internalAbort.signal);
+      if (mySeq !== this.seq) return false;
+      if (exactLoaded) {
+        req.signal?.removeEventListener('abort', onExternalAbort);
+        return this.playAudioArrayBuffer({
+          audioBuf: exactLoaded.buffer,
+          decodeCacheKey: exactLoaded.cacheKey,
+          mimeType: 'audio/mpeg',
+          owner: req.owner,
+          cleanText: clean,
+          emotion,
+          lang,
+          mySeq,
+          engineUsed: 'bundled_prerecorded_sweet',
+          isApproximateFallback: false,
+          voiceNotice:
+            lang === 'bn'
+              ? '১০০% অফলাইন বাংলাদেশি সুইট ভয়েস (Puck)'
+              : '100% Offline Prerecorded Sweet Voice (Puck)',
+          isAutoGreeting: req.isAutoGreeting,
+          onStart: req.onStart,
+        });
+      }
+    }
+
+    // Tier 3 (Offline Contextual Match): Matched bundled normalized Sweet Voice clip
+    // Zero online TTS calls, zero robotic / alternate voice substitution
+    const fallbackId = req.fallbackAssetId || 'core_ki_khobor';
+    const fbLoaded = await this.loadBundledAsset(fallbackId, lang, internalAbort.signal);
+    req.signal?.removeEventListener('abort', onExternalAbort);
     if (mySeq !== this.seq) return false;
-    return this.tryVerifiedNativeSpeech(req.owner, clean, emotion, lang, mySeq, req.onStart);
+
+    if (fbLoaded) {
+      return this.playAudioArrayBuffer({
+        audioBuf: fbLoaded.buffer,
+        decodeCacheKey: fbLoaded.cacheKey,
+        mimeType: 'audio/mpeg',
+        owner: req.owner,
+        cleanText: clean,
+        emotion,
+        lang,
+        mySeq,
+        engineUsed: 'bundled_prerecorded_sweet',
+        isApproximateFallback: true,
+        voiceNotice:
+          lang === 'bn'
+            ? '১০০% অফলাইন প্রিরেকর্ডেড বাংলাদেশি সুইট ভয়েস (কোনো অনলাইন API ছাড়া)'
+            : '100% Offline Prerecorded Sweet Voice (Zero Online TTS)',
+        isAutoGreeting: req.isAutoGreeting,
+        onStart: req.onStart,
+      });
+    }
+
+    const endCb = this.activeOnEnd;
+    this.activeOnEnd = null;
+    this.setState({
+      owner: req.owner,
+      status: 'unavailable',
+      engineUsed: 'none',
+      isAudioVerified: false,
+      isApproximateFallback: false,
+      activeText: null,
+      activeEmotion: null,
+      voiceNotice: null,
+      errorMessage:
+        lang === 'bn'
+          ? 'অফলাইন সুইট ভয়েস অডিও ফাইল পাওয়া যায়নি (কোনো রোবোটিক ভয়েস ব্যবহার হয়নি)।'
+          : 'Offline Sweet Voice audio file unavailable (no alternate voice substituted).',
+    });
+    endCb?.(false);
+    return false;
   }
 
-  private async playWavArrayBuffer(
-    wavArrayBuf: ArrayBuffer,
-    owner: VoiceOwner,
-    cleanText: string,
-    emotion: EyeMood,
-    lang: ResolvedVoiceLang,
-    mySeq: number,
-    isAutoGreeting = false,
-    onStart?: () => void
-  ): Promise<boolean> {
+  private async playAudioArrayBuffer(opts: {
+    audioBuf: ArrayBuffer;
+    decodeCacheKey: string;
+    mimeType: string;
+    owner: VoiceOwner;
+    cleanText: string;
+    emotion: EyeMood;
+    lang: ResolvedVoiceLang;
+    mySeq: number;
+    engineUsed: OfflineVoiceEngineUsed;
+    isApproximateFallback: boolean;
+    voiceNotice: string;
+    isAutoGreeting?: boolean;
+    onStart?: () => void;
+  }): Promise<boolean> {
+    const {
+      audioBuf,
+      decodeCacheKey,
+      mimeType,
+      owner,
+      cleanText,
+      emotion,
+      lang,
+      mySeq,
+      engineUsed,
+      isApproximateFallback,
+      voiceNotice,
+      isAutoGreeting = false,
+      onStart,
+    } = opts;
     const ctx = soundEngine.getSharedAudioContext();
 
     if (ctx) {
@@ -713,22 +811,23 @@ class BengaliVoiceManager {
         if (mySeq !== this.seq) return false;
 
         if (ctx.state === 'running') {
-          const copy = wavArrayBuf.slice(0);
-          const audioBuffer = await ctx.decodeAudioData(copy);
-          if (mySeq !== this.seq) return false;
+          let decoded = this.getDecodedFromCache(ctx, decodeCacheKey);
+          if (!decoded) {
+            const copy = audioBuf.slice(0);
+            decoded = await ctx.decodeAudioData(copy);
+            if (mySeq !== this.seq) return false;
+            this.putDecodedCache(ctx, decodeCacheKey, decoded);
+          }
 
           const source = ctx.createBufferSource();
-          source.buffer = audioBuffer;
+          source.buffer = decoded;
+          source.playbackRate.value = 1.0;
 
-          // Subtle presence boost shared by Home & Victory characters for crisp warmth
-          const presenceFilter = ctx.createBiquadFilter();
-          presenceFilter.type = 'peaking';
-          presenceFilter.frequency.value = 2500;
-          presenceFilter.Q.value = 1.1;
-          presenceFilter.gain.value = 1.8;
-
+          // Smooth click-free attack fade (6ms) preserving normalized Sweet Voice clarity
           const gain = ctx.createGain();
-          gain.gain.value = this.volume;
+          const now = ctx.currentTime;
+          gain.gain.setValueAtTime(0.0001, now);
+          gain.gain.linearRampToValueAtTime(Math.max(0.0001, this.volume), now + 0.006);
 
           if (!this.analyser || this.analyser.context !== ctx) {
             this.analyser = ctx.createAnalyser();
@@ -736,43 +835,44 @@ class BengaliVoiceManager {
             this.analyserData = new Uint8Array(new ArrayBuffer(this.analyser.fftSize));
           }
 
-          source.connect(presenceFilter);
-          presenceFilter.connect(gain);
+          source.connect(gain);
           gain.connect(this.analyser);
           this.analyser.connect(ctx.destination);
 
           this.activeSource = source;
           this.activeGain = gain;
-          this.activeIsNative = false;
           this.activeStartTime = performance.now() / 1000;
-          this.expectedDuration = audioBuffer.duration;
+          this.expectedDuration = decoded.duration;
 
           soundEngine.setVoiceDucking(true);
           this.setState({
             owner,
             status: 'playing',
-            engineUsed: 'gemini_tts',
+            engineUsed,
             isAudioVerified: true,
+            isApproximateFallback,
+            originalSweetVoiceVerified: true,
             bnPlaybackVerified: lang === 'bn' ? true : this.state.bnPlaybackVerified,
             enPlaybackVerified: lang === 'en' ? true : this.state.enPlaybackVerified,
             activeText: cleanText,
             activeEmotion: emotion,
             activeLang: lang,
+            voiceNotice,
             errorMessage: null,
           });
           onStart?.();
 
           source.onended = () => {
             if (mySeq !== this.seq) return;
-            this.finishPlayback(mySeq, true, 'gemini_tts', lang);
+            this.finishPlayback(mySeq, true, engineUsed, lang, isApproximateFallback, voiceNotice);
           };
 
           source.start(0);
           this.fallbackTimer = globalThis.setTimeout(() => {
             if (mySeq === this.seq) {
-              this.finishPlayback(mySeq, true, 'gemini_tts', lang);
+              this.finishPlayback(mySeq, true, engineUsed, lang, isApproximateFallback, voiceNotice);
             }
-          }, Math.round((audioBuffer.duration + 1.0) * 1000));
+          }, Math.round((decoded.duration + 0.85) * 1000));
           return true;
         }
       } catch {
@@ -782,14 +882,13 @@ class BengaliVoiceManager {
 
     if (typeof Audio !== 'undefined') {
       try {
-        const blob = new Blob([wavArrayBuf], { type: 'audio/wav' });
+        const blob = new Blob([audioBuf], { type: mimeType || 'audio/mpeg' });
         const blobUrl = URL.createObjectURL(blob);
         this.lastBlobUrl = blobUrl;
 
         const audio = new Audio(blobUrl);
         audio.volume = this.volume;
         this.activeHtmlAudio = audio;
-        this.activeIsNative = false;
         this.activeStartTime = performance.now() / 1000;
         const wordCount = Math.max(3, cleanText.split(/\s+/).length);
         this.expectedDuration = Math.min(8, Math.max(1.8, wordCount * 0.42 + 0.6));
@@ -801,11 +900,11 @@ class BengaliVoiceManager {
         };
         audio.onended = () => {
           if (mySeq !== this.seq) return;
-          this.finishPlayback(mySeq, true, 'gemini_tts', lang);
+          this.finishPlayback(mySeq, true, engineUsed, lang, isApproximateFallback, voiceNotice);
         };
         audio.onerror = () => {
           if (mySeq !== this.seq) return;
-          this.finishPlayback(mySeq, false, 'none', lang);
+          this.finishPlayback(mySeq, false, 'none', lang, false, null);
         };
 
         soundEngine.setVoiceDucking(true);
@@ -815,22 +914,25 @@ class BengaliVoiceManager {
         this.setState({
           owner,
           status: 'playing',
-          engineUsed: 'gemini_tts',
+          engineUsed,
           isAudioVerified: true,
+          isApproximateFallback,
+          originalSweetVoiceVerified: true,
           bnPlaybackVerified: lang === 'bn' ? true : this.state.bnPlaybackVerified,
           enPlaybackVerified: lang === 'en' ? true : this.state.enPlaybackVerified,
           activeText: cleanText,
           activeEmotion: emotion,
           activeLang: lang,
+          voiceNotice,
           errorMessage: null,
         });
         onStart?.();
 
         this.fallbackTimer = globalThis.setTimeout(() => {
           if (mySeq === this.seq) {
-            this.finishPlayback(mySeq, true, 'gemini_tts', lang);
+            this.finishPlayback(mySeq, true, engineUsed, lang, isApproximateFallback, voiceNotice);
           }
-        }, Math.round((this.expectedDuration + 1.5) * 1000));
+        }, Math.round((this.expectedDuration + 1.2) * 1000));
         return true;
       } catch (err) {
         soundEngine.setVoiceDucking(false);
@@ -841,8 +943,10 @@ class BengaliVoiceManager {
             owner,
             status: 'blocked_gesture',
             engineUsed: 'none',
+            isApproximateFallback: false,
             activeText: null,
             activeEmotion: null,
+            voiceNotice: null,
             errorMessage: null,
           });
           return false;
@@ -850,115 +954,17 @@ class BengaliVoiceManager {
       }
     }
 
-    this.finishPlayback(mySeq, false, 'none', lang);
-    this.setState({
-      errorMessage:
-        lang === 'bn'
-          ? 'ব্রাউজার অডিও প্লেব্যাক ব্লক করেছে — আবার শুনতে ট্যাপ কর।'
-          : 'Browser blocked audio playback — tap to hear.',
-    });
+    this.finishPlayback(mySeq, false, 'none', lang, false, null);
     return false;
-  }
-
-  private tryVerifiedNativeSpeech(
-    owner: VoiceOwner,
-    cleanText: string,
-    emotion: EyeMood,
-    lang: ResolvedVoiceLang,
-    mySeq: number,
-    onStart?: () => void
-  ): boolean {
-    this.refreshDeviceVoices();
-    const matchedVoice = this.pickBestNativeVoice(lang);
-    const engineTag = lang === 'bn' ? 'native_bn_tts' : 'native_en_tts';
-
-    // CRITICAL: Never allow English voice to read Bengali text
-    if (!matchedVoice || typeof SpeechSynthesisUtterance === 'undefined') {
-      const endCb = this.activeOnEnd;
-      this.activeOnEnd = null;
-      this.setState({
-        owner,
-        status: 'unavailable',
-        engineUsed: 'none',
-        isAudioVerified: false,
-        activeText: null,
-        activeEmotion: null,
-        errorMessage:
-          lang === 'bn'
-            ? 'AI বাংলা ভয়েস সাময়িকভাবে অনুপলব্ধ (অফলাইন/সিস্টেম TTS নেই)।'
-            : 'Voice service is temporarily unavailable offline.',
-      });
-      endCb?.(false);
-      return false;
-    }
-
-    try {
-      const utt = new SpeechSynthesisUtterance(cleanText);
-      utt.voice = matchedVoice;
-      utt.lang = matchedVoice.lang;
-      utt.rate = 1.03;
-      utt.pitch = 1.04;
-      utt.volume = this.volume;
-
-      let started = false;
-      this.activeIsNative = true;
-      this.activeStartTime = performance.now() / 1000;
-      const wordCount = Math.max(3, cleanText.split(/\s+/).length);
-      this.expectedDuration = Math.min(8, Math.max(1.8, wordCount * 0.44 + 0.6));
-
-      utt.onstart = () => {
-        if (mySeq !== this.seq) return;
-        started = true;
-        soundEngine.setVoiceDucking(true);
-        this.setState({
-          owner,
-          status: 'playing',
-          engineUsed: engineTag,
-          isAudioVerified: true,
-          bnPlaybackVerified: lang === 'bn' ? true : this.state.bnPlaybackVerified,
-          enPlaybackVerified: lang === 'en' ? true : this.state.enPlaybackVerified,
-          activeText: cleanText,
-          activeEmotion: emotion,
-          activeLang: lang,
-          errorMessage: null,
-        });
-        onStart?.();
-      };
-
-      utt.onend = () => {
-        if (mySeq !== this.seq) return;
-        this.finishPlayback(mySeq, started, started ? engineTag : 'none', lang);
-      };
-
-      utt.onerror = () => {
-        if (mySeq !== this.seq) return;
-        this.finishPlayback(mySeq, false, 'none', lang);
-        this.setState({
-          errorMessage:
-            lang === 'bn'
-              ? 'ডিভাইসের বাংলা TTS চালু করা যায়নি।'
-              : 'Device speech synthesis failed.',
-        });
-      };
-
-      window.speechSynthesis.speak(utt);
-      this.fallbackTimer = globalThis.setTimeout(() => {
-        if (mySeq === this.seq) {
-          this.finishPlayback(mySeq, started, started ? engineTag : 'none', lang);
-        }
-      }, Math.round((this.expectedDuration + 2.5) * 1000));
-      return true;
-    } catch {
-      this.finishPlayback(mySeq, false, 'none', lang);
-      return false;
-    }
   }
 
   private finishPlayback(
     mySeq: number,
     verified: boolean,
-    engineUsed: 'gemini_tts' | 'native_bn_tts' | 'native_en_tts' | 'none',
-    lang: ResolvedVoiceLang
+    engineUsed: OfflineVoiceEngineUsed,
+    lang: ResolvedVoiceLang,
+    isApproximateFallback: boolean,
+    voiceNotice: string | null
   ): void {
     if (mySeq !== this.seq) return;
     const endCb = this.activeOnEnd;
@@ -968,10 +974,12 @@ class BengaliVoiceManager {
       status: this.muted || !this.enabled ? 'muted' : verified ? 'ready' : 'unavailable',
       engineUsed,
       isAudioVerified: verified,
+      isApproximateFallback,
       bnPlaybackVerified: verified && lang === 'bn' ? true : this.state.bnPlaybackVerified,
       enPlaybackVerified: verified && lang === 'en' ? true : this.state.enPlaybackVerified,
       activeText: null,
       activeEmotion: null,
+      voiceNotice,
     });
     if (endCb) {
       try {

@@ -129,6 +129,8 @@ function shiftHazard(h: HazardDef, sx: number, sy: number, prefix: string): Haza
     triggerX: h.triggerX !== undefined ? h.triggerX + sx : undefined,
     triggerYMin: h.triggerYMin !== undefined ? h.triggerYMin + sy : undefined,
     triggerYMax: h.triggerYMax !== undefined ? h.triggerYMax + sy : undefined,
+    minX: h.minX !== undefined ? h.minX + sx : undefined,
+    maxX: h.maxX !== undefined ? h.maxX + sx : undefined,
   };
 }
 
@@ -913,6 +915,14 @@ export function expandStoryLevel(
     x: t.x + shiftX,
     y: t.y + shiftY,
   }));
+  const shiftedPhysicsObjects = (base.physicsObjects ?? []).map((po) => ({
+    ...po,
+    x: po.x + shiftX,
+    y: po.y + shiftY,
+    patrolMinX: po.patrolMinX + shiftX,
+    patrolMaxX: po.patrolMaxX + shiftX,
+    surfaceY: po.surfaceY + shiftY,
+  }));
 
   let shiftedPhase2 = base.phase2Override;
   if (base.phase2Override) {
@@ -993,6 +1003,7 @@ export function expandStoryLevel(
     doors: shiftedDoors,
     checkpoints: [...prefixCheckpoints, ...shiftedCheckpoints],
     gravityZones: shiftedGravity,
+    physicsObjects: shiftedPhysicsObjects.length > 0 ? shiftedPhysicsObjects : undefined,
     buttons: shiftedButtons,
     triggers: [...prefixTriggers, ...shiftedTriggers],
     phase2Override: shiftedPhase2,

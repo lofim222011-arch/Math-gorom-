@@ -7,16 +7,20 @@ import {
   ChevronRight,
   Sparkles,
   Compass,
+  Trophy,
 } from 'lucide-react';
+import { homeVoiceEngine } from '../game/homeVoiceEngine';
 import { getLevelSummary } from '../game/levels';
 import { getDifficultyTier } from '../game/themes';
-import type { PlayerProgress } from '../game/types';
+import type { PlayerProgress, VoiceLanguageMode } from '../game/types';
 
 interface LevelSelectModalProps {
   playerName: string;
   progress: PlayerProgress;
   currentLevelId: number;
+  voiceLanguage?: VoiceLanguageMode;
   onSelectLevel: (levelId: number) => void;
+  onOpenRecords?: () => void;
   onClose: () => void;
 }
 
@@ -26,14 +30,23 @@ export function LevelSelectModal({
   playerName,
   progress,
   currentLevelId,
+  voiceLanguage = 'bn',
   onSelectLevel,
+  onOpenRecords,
   onClose,
 }: LevelSelectModalProps) {
-  const maxVisibleLevel = Math.max(20, Math.ceil((progress.unlockedLevel + 8) / PAGE_SIZE) * PAGE_SIZE);
+  const maxVisibleLevel = Math.max(
+    50,
+    Math.ceil((progress.unlockedLevel + 10) / PAGE_SIZE) * PAGE_SIZE
+  );
   const totalPages = Math.max(1, Math.ceil(maxVisibleLevel / PAGE_SIZE));
-  const initialPage = Math.max(0, Math.min(totalPages - 1, Math.floor((currentLevelId - 1) / PAGE_SIZE)));
+  const initialPage = Math.max(
+    0,
+    Math.min(totalPages - 1, Math.floor((currentLevelId - 1) / PAGE_SIZE))
+  );
 
   const [page, setPage] = useState(initialPage);
+  const isEn = homeVoiceEngine.resolveEffectiveLanguage(voiceLanguage) === 'en';
 
   const pageStart = page * PAGE_SIZE + 1;
   const pageEnd = pageStart + PAGE_SIZE - 1;
@@ -56,12 +69,12 @@ export function LevelSelectModal({
     <div className="fixed inset-0 z-50 bg-[#06060a]/85 backdrop-blur-md flex items-center justify-center p-3 sm:p-6">
       <div className="w-full max-w-4xl max-h-[92vh] flex flex-col rounded-2xl glass-panel border border-white/15 animate-liquid-enter overflow-hidden">
         {/* Header */}
-        <div className="flex items-center justify-between gap-4 px-5 sm:px-6 py-4 border-b border-white/10">
+        <div className="flex items-center justify-between gap-3 px-5 sm:px-6 py-4 border-b border-white/10">
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <Compass className="w-5 h-5 text-[#a855f7] shrink-0" />
               <h2 className="text-lg sm:text-2xl font-bold text-white truncate">
-                অনন্ত ওয়ার্ল্ড ম্যাপ — {playerName}
+                {isEn ? `Level Select — ${playerName}` : `লেভেল নির্বাচন — ${playerName}`}
               </h2>
               <span
                 className="text-[11px] font-bold px-2 py-0.5 rounded-md border border-white/10 bg-black/40"
@@ -72,31 +85,47 @@ export function LevelSelectModal({
             </div>
             <p className="text-xs sm:text-sm text-zinc-400 mt-1 flex flex-wrap items-center gap-2">
               <span className="font-mono-tabular text-[#22ff88]">
-                আনলক: লেভেল {progress.unlockedLevel}
+                {isEn ? `Unlocked: ${progress.unlockedLevel}` : `আনলক: লেভেল ${progress.unlockedLevel}`}
               </span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono-tabular">সম্পন্ন: {progress.completedLevels.length}</span>
+              <span className="font-mono-tabular">
+                {isEn ? `Cleared: ${progress.completedLevels.length}` : `সম্পন্ন: ${progress.completedLevels.length}`}
+              </span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono-tabular">মৃত্যু: {progress.totalDeaths}</span>
+              <span className="font-mono-tabular">
+                {isEn ? `Deaths: ${progress.totalDeaths}` : `মৃত্যু: ${progress.totalDeaths}`}
+              </span>
               {progress.unlockedChallenges && progress.unlockedChallenges.length > 0 && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="inline-flex items-center gap-1 text-[#facc15]">
                     <Sparkles className="w-3.5 h-3.5" />
-                    চ্যালেঞ্জ: {progress.unlockedChallenges.length}
+                    {isEn ? `Challenges: ${progress.unlockedChallenges.length}` : `চ্যালেঞ্জ: ${progress.unlockedChallenges.length}`}
                   </span>
                 </>
               )}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="বন্ধ কর"
-            className="h-10 w-10 rounded-xl glass-subcard hover:bg-white/10 border border-white/10 text-zinc-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {onOpenRecords && (
+              <button
+                type="button"
+                onClick={onOpenRecords}
+                className="h-10 px-3 rounded-xl glass-subcard hover:bg-white/10 border border-white/12 text-xs font-bold text-[#22ff88] flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <Trophy className="w-4 h-4 shrink-0" />
+                <span className="hidden sm:inline">{isEn ? 'Records' : 'রেকর্ড'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={isEn ? 'Close' : 'বন্ধ কর'}
+              className="h-10 w-10 rounded-xl glass-subcard hover:bg-white/10 border border-white/10 text-zinc-300 hover:text-white flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Pagination Bar */}
@@ -109,10 +138,10 @@ export function LevelSelectModal({
               className="h-8 px-2.5 rounded-lg glass-subcard border border-white/10 text-zinc-200 hover:bg-white/10 disabled:opacity-35 disabled:cursor-not-allowed flex items-center gap-1 cursor-pointer"
             >
               <ChevronLeft className="w-4 h-4" />
-              <span className="hidden sm:inline">আগের</span>
+              <span className="hidden sm:inline">{isEn ? 'Prev' : 'আগের'}</span>
             </button>
             <span className="font-mono-tabular font-semibold text-zinc-200 px-2">
-              লেভেল {pageStart} – {pageEnd}
+              {isEn ? `Levels ${pageStart} – ${pageEnd}` : `লেভেল ${pageStart} – ${pageEnd}`}
             </span>
             <button
               type="button"
@@ -120,7 +149,7 @@ export function LevelSelectModal({
               onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
               className="h-8 px-2.5 rounded-lg glass-subcard border border-white/10 text-zinc-200 hover:bg-white/10 disabled:opacity-35 disabled:cursor-not-allowed flex items-center gap-1 cursor-pointer"
             >
-              <span className="hidden sm:inline">পরের</span>
+              <span className="hidden sm:inline">{isEn ? 'Next' : 'পরের'}</span>
               <ChevronRight className="w-4 h-4" />
             </button>
           </div>
@@ -128,9 +157,9 @@ export function LevelSelectModal({
           <button
             type="button"
             onClick={jumpToHighest}
-            className="h-8 px-3 rounded-lg bg-[#a855f7]/20 hover:bg-[#a855f7]/35 border border-[#a855f7]/45 text-[#e9d5ff] font-semibold cursor-pointer transition-colors"
+            className="h-8 px-3 rounded-lg bg-[#a855f7]/20 hover:bg-[#a855f7]/35 border border-[#a855f7]/45 text-[#e9d5ff] font-semibold cursor-pointer transition-colors whitespace-nowrap"
           >
-            সর্বোচ্চ আনলক ({progress.unlockedLevel})
+            {isEn ? `Latest (${progress.unlockedLevel})` : `সর্বোচ্চ আনলক (${progress.unlockedLevel})`}
           </button>
         </div>
 
@@ -182,11 +211,11 @@ export function LevelSelectModal({
                     {lvl.worldNameBn}
                   </p>
                   <p className="text-sm font-semibold leading-snug line-clamp-2 mt-0.5">
-                    {unlocked ? lvl.title : 'তালাবদ্ধ'}
+                    {unlocked ? lvl.title : isEn ? 'Locked' : 'তালাবদ্ধ'}
                   </p>
                   {unlocked && bestDeaths !== undefined && (
                     <p className="text-[11px] text-zinc-400 font-mono-tabular mt-1">
-                      সেরা: {bestDeaths} মৃত্যু
+                      {isEn ? `Best: ${bestDeaths} deaths` : `সেরা: ${bestDeaths} মৃত্যু`}
                     </p>
                   )}
                 </div>

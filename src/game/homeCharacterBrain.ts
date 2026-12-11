@@ -1,6 +1,8 @@
 import type { CharacterAnimState, EyeMood, IdlePersonalityPose } from './character';
 import { homeVoiceEngine } from './homeVoiceEngine';
 import { selectHomeVoiceDialogue, getDialogueText, type ResolvedVoiceLang } from './homeVoiceDialogues';
+import { localAIBrainService } from './offlineAI/LocalAIBrainService';
+import { offlineMemoryStore } from './offlineAI/OfflineMemoryStore';
 
 const HOME_MEMORY_STORAGE_KEY = 'matha_gorom_home_mascot_memory';
 
@@ -77,7 +79,6 @@ export interface HomeMascotFrameOutput {
   reactTimer: number;
   reactDuration: number;
   popScale: number;
-  isListening: boolean;
   quip: string | null;
 }
 
@@ -134,45 +135,10 @@ function smoothStep(t: number): number {
   return c * c * (3 - 2 * c);
 }
 
-function getApiBase(): string {
-  try {
-    const env = (import.meta as { env?: Record<string, string | undefined> }).env;
-    return (env?.VITE_API_BASE_URL || '').replace(/\/$/, '');
-  } catch {
-    return '';
-  }
-}
-
-function isValidBehaviourPose(val: unknown): val is HomeBehaviourId {
-  return (
-    val === 'look_left_right' ||
-    val === 'look_at_player' ||
-    val === 'head_tilt_ponder' ||
-    val === 'body_shift' ||
-    val === 'funny_idle' ||
-    val === 'bored_sigh' ||
-    val === 'playful_dance' ||
-    val === 'touch_react' ||
-    val === 'surprise_pop' ||
-    val === 'logo_salute'
-  );
-}
-
-function isValidEmotion(val: unknown): val is EyeMood {
-  return (
-    val === 'calm' ||
-    val === 'curious' ||
-    val === 'excited' ||
-    val === 'surprised' ||
-    val === 'mischievous' ||
-    val === 'victory'
-  );
-}
-
 /**
- * Home Screen Character Brain:
- * Combines responsive 60fps personality FSM with server-side Gemini AI conversation &
- * spontaneous humor, strictly using the shared BengaliVoiceManager voice identity.
+ * Home Screen Character Brain (X.5 Complete Offline):
+ * Combines responsive 60fps personality FSM with on-device LocalAIBrainService
+ * and OfflineMemoryStore, strictly using the shared BengaliVoiceManager voice identity.
  */
 class HomeCharacterBrain {
   private active = false;
@@ -197,7 +163,6 @@ class HomeCharacterBrain {
   private boredQuipCooldown = 0;
   private lastPointerX = 0.68;
   private lastPointerY = 0.5;
-  private listening = false;
   private aiAbortController: AbortController | null = null;
   private aiSeq = 0;
 
@@ -206,13 +171,26 @@ class HomeCharacterBrain {
   }
 
   private loadMemory(): HomeMascotMemory {
+    const sealed = offlineMemoryStore.getSnapshot();
     try {
       if (typeof localStorage === 'undefined') {
-        return { ...DEFAULT_MEMORY, traits: { ...DEFAULT_MEMORY.traits } };
+        return {
+          ...DEFAULT_MEMORY,
+          traits: { ...DEFAULT_MEMORY.traits },
+          recentSpokenTexts: sealed.recentHomeSpokenTexts.slice(-10),
+          conversationHistory: sealed.conversations.slice(-10),
+          recentReplyIds: sealed.recentReplyIds.slice(-6),
+        };
       }
       const raw = localStorage.getItem(HOME_MEMORY_STORAGE_KEY);
       if (!raw) {
-        return { ...DEFAULT_MEMORY, traits: { ...DEFAULT_MEMORY.traits } };
+        return {
+          ...DEFAULT_MEMORY,
+          traits: { ...DEFAULT_MEMORY.traits },
+          recentSpokenTexts: sealed.recentHomeSpokenTexts.slice(-10),
+          conversationHistory: sealed.conversations.slice(-10),
+          recentReplyIds: sealed.recentReplyIds.slice(-6),
+        };
       }
       const parsed = JSON.parse(raw) as Partial<HomeMascotMemory>;
       return {
@@ -225,15 +203,24 @@ class HomeCharacterBrain {
         recentInteractions: Array.isArray(parsed.recentInteractions)
           ? parsed.recentInteractions.slice(-10)
           : [],
-        recentReplyIds: Array.isArray(parsed.recentReplyIds)
-          ? parsed.recentReplyIds.slice(-6)
-          : [],
-        recentSpokenTexts: Array.isArray(parsed.recentSpokenTexts)
-          ? parsed.recentSpokenTexts.slice(-10)
-          : [],
-        conversationHistory: Array.isArray(parsed.conversationHistory)
-          ? parsed.conversationHistory.slice(-10)
-          : [],
+        recentReplyIds:
+          sealed.recentReplyIds.length > 0
+            ? sealed.recentReplyIds.slice(-6)
+            : Array.isArray(parsed.recentReplyIds)
+              ? parsed.recentReplyIds.slice(-6)
+              : [],
+        recentSpokenTexts:
+          sealed.recentHomeSpokenTexts.length > 0
+            ? sealed.recentHomeSpokenTexts.slice(-10)
+            : Array.isArray(parsed.recentSpokenTexts)
+              ? parsed.recentSpokenTexts.slice(-10)
+              : [],
+        conversationHistory:
+          sealed.conversations.length > 0
+            ? sealed.conversations.slice(-10)
+            : Array.isArray(parsed.conversationHistory)
+              ? parsed.conversationHistory.slice(-10)
+              : [],
         lastExpression: parsed.lastExpression ?? 'calm',
         traits: {
           ...DEFAULT_MEMORY.traits,
@@ -266,24 +253,8 @@ class HomeCharacterBrain {
     }
   }
 
-  setListening(active: boolean): void {
-    this.listening = active;
-    if (active) {
-      this.noInputSeconds = 0;
-      this.activateBehaviour('head_tilt_ponder', 8.0, 'curious');
-      this.energyPulse = Math.max(this.energyPulse, 0.7);
-    } else if (this.currentBehaviour === 'head_tilt_ponder') {
-      this.activateBehaviour('look_at_player', 2.4, 'calm');
-    }
-  }
-
-  isListening(): boolean {
-    return this.listening;
-  }
-
   start(): void {
     this.active = true;
-    this.listening = false;
     this.noInputSeconds = 0;
     this.behaviourTimer = 0;
     this.transitionTimer = 0;
@@ -295,7 +266,6 @@ class HomeCharacterBrain {
   stop(): void {
     if (!this.active) return;
     this.active = false;
-    this.listening = false;
     this.pendingQuip = null;
     this.energyPulse = 0;
     this.cancelPendingAI();
@@ -342,6 +312,7 @@ class HomeCharacterBrain {
       recentSpokenTexts: [],
       conversationHistory: [],
     };
+    offlineMemoryStore.resetCharacterMemoryOnly();
     this.saveMemory();
   }
 
@@ -363,63 +334,40 @@ class HomeCharacterBrain {
         ...this.memory.conversationHistory,
         { role: 'mascot' as const, text: clean, lang, timestamp: Date.now() },
       ].slice(-10);
+      offlineMemoryStore.recordConversationTurn({ role: 'mascot', text: clean, lang });
     }
     this.saveMemory();
   }
 
-  private async fetchAIReply(opts: {
+  private async fetchOfflineAIReply(opts: {
     trigger: HomeAITrigger;
     lang: ResolvedVoiceLang;
     playerSpeech?: string;
-  }): Promise<{ message: string; emotion: EyeMood; pose: HomeBehaviourId } | null> {
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      return null;
-    }
-
+  }): Promise<{
+    message: string;
+    emotion: EyeMood;
+    pose: HomeBehaviourId;
+    mappedAssetId: string | null;
+  } | null> {
     this.cancelPendingAI();
     const mySeq = this.aiSeq;
-    const controller = new AbortController();
-    this.aiAbortController = controller;
-
     try {
-      const res = await fetch(`${getApiBase()}/api/home-character/reply`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          trigger: opts.trigger,
-          language: opts.lang,
-          playerName: this.playerName || undefined,
-          playerSpeech: opts.playerSpeech || undefined,
-          stats: this.stats,
-          conversationHistory: this.memory.conversationHistory.slice(-8),
-          recentMessages: this.memory.recentSpokenTexts.slice(-8),
-        }),
+      const reply = await localAIBrainService.generateHomeReply({
+        trigger: opts.trigger,
+        lang: opts.lang,
+        playerName: this.playerName || undefined,
+        playerSpeech: opts.playerSpeech,
+        stats: this.stats,
       });
-
       if (!this.active || mySeq !== this.aiSeq) return null;
-      if (!res.ok) return null;
-
-      const data = (await res.json().catch(() => ({}))) as {
-        message?: string;
-        emotion?: unknown;
-        reactionPose?: unknown;
-      };
-
-      const msg = typeof data.message === 'string' ? data.message.trim() : '';
-      if (!msg) return null;
-
       return {
-        message: msg,
-        emotion: isValidEmotion(data.emotion) ? data.emotion : 'mischievous',
-        pose: isValidBehaviourPose(data.reactionPose) ? data.reactionPose : 'touch_react',
+        message: reply.message,
+        emotion: reply.emotion,
+        pose: reply.pose,
+        mappedAssetId: reply.mappedAssetId,
       };
     } catch {
       return null;
-    } finally {
-      if (this.aiAbortController === controller) {
-        this.aiAbortController = null;
-      }
     }
   }
 
@@ -429,7 +377,7 @@ class HomeCharacterBrain {
     if (!cfg.enabled || cfg.volume <= 0.01) return null;
 
     const lang = cfg.resolved;
-    const aiReply = await this.fetchAIReply({
+    const aiReply = await this.fetchOfflineAIReply({
       trigger: returningFromGame ? 'returning_home' : 'greeting',
       lang,
     });
@@ -444,6 +392,8 @@ class HomeCharacterBrain {
         emotion: aiReply.emotion,
         poseHint: aiReply.pose,
         lang,
+        assetId: aiReply.mappedAssetId,
+        fallbackAssetId: 'core_ki_khobor',
         category: 'greeting',
         isAutoGreeting: true,
       });
@@ -464,13 +414,13 @@ class HomeCharacterBrain {
     trigger: 'mascot_tap' | 'mascot_surprise' | 'logo_tap' | 'spontaneous',
     fallbackCategory: 'mascot_tap' | 'mascot_surprise' | 'logo_tap' | 'idle'
   ): Promise<void> {
-    if (!this.active || this.listening) return;
+    if (!this.active) return;
     const cfg = homeVoiceEngine.getConfig();
     if (!cfg.enabled || cfg.volume <= 0.01) return;
 
     const lang = cfg.resolved;
-    const aiReply = await this.fetchAIReply({ trigger, lang });
-    if (!this.active || this.listening) return;
+    const aiReply = await this.fetchOfflineAIReply({ trigger, lang });
+    if (!this.active) return;
 
     if (aiReply) {
       this.activateBehaviour(aiReply.pose, 2.5, aiReply.emotion);
@@ -481,6 +431,8 @@ class HomeCharacterBrain {
         emotion: aiReply.emotion,
         poseHint: aiReply.pose,
         lang,
+        assetId: aiReply.mappedAssetId,
+        fallbackAssetId: aiReply.mappedAssetId ?? 'tap_play',
         category: fallbackCategory,
       });
       this.pendingQuip = aiReply.message;
@@ -521,15 +473,13 @@ class HomeCharacterBrain {
 
     const voiceMuted =
       !homeVoiceEngine.getConfig().enabled || homeVoiceEngine.getConfig().volume <= 0.01;
-    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
 
     if (fastDoubleTap) {
       this.activateBehaviour('surprise_pop', 1.35, 'surprised');
       this.energyPulse = 1;
       this.saveMemory();
-      if (isOffline || voiceMuted) {
-        const spoke = voiceMuted ? null : homeVoiceEngine.speakCategory('mascot_surprise', { force: true });
-        return spoke?.text ?? SURPRISE_QUIPS[Math.floor(Math.random() * SURPRISE_QUIPS.length)];
+      if (voiceMuted) {
+        return SURPRISE_QUIPS[Math.floor(Math.random() * SURPRISE_QUIPS.length)];
       }
       void this.triggerAIReaction('mascot_surprise', 'mascot_surprise');
       return null;
@@ -539,9 +489,8 @@ class HomeCharacterBrain {
       this.activateBehaviour('touch_react', 1.25, Math.random() > 0.4 ? 'mischievous' : 'excited');
       this.energyPulse = 1;
       this.saveMemory();
-      if (isOffline || voiceMuted) {
-        const spoke = voiceMuted ? null : homeVoiceEngine.speakCategory('mascot_tap', { force: true });
-        return spoke?.text ?? TOUCH_QUIPS[Math.floor(Math.random() * TOUCH_QUIPS.length)];
+      if (voiceMuted) {
+        return TOUCH_QUIPS[Math.floor(Math.random() * TOUCH_QUIPS.length)];
       }
       void this.triggerAIReaction('mascot_tap', 'mascot_tap');
       return null;
@@ -579,51 +528,14 @@ class HomeCharacterBrain {
       this.saveMemory();
       const voiceMuted =
         !homeVoiceEngine.getConfig().enabled || homeVoiceEngine.getConfig().volume <= 0.01;
-      const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-      if (isOffline || voiceMuted) {
-        const spoke = voiceMuted ? null : homeVoiceEngine.speakCategory('logo_tap', { force: true });
-        return spoke?.text ?? TOUCH_QUIPS[Math.floor(Math.random() * TOUCH_QUIPS.length)];
+      if (voiceMuted) {
+        return TOUCH_QUIPS[Math.floor(Math.random() * TOUCH_QUIPS.length)];
       }
       void this.triggerAIReaction('logo_tap', 'logo_tap');
       return null;
     }
     this.saveMemory();
     return null;
-  }
-
-  onEarDoubleTap(activating: boolean, onPromptComplete?: (verified: boolean) => void): string {
-    if (!this.active) return 'আমি শুনছি, বল!';
-    this.noInputSeconds = 0;
-    this.memory.totalInteractions += 1;
-    this.memory.traits.curiosity = clamp(this.memory.traits.curiosity + 0.02, 0.4, 0.98);
-
-    if (!activating) {
-      this.setListening(false);
-      this.cancelPendingAI();
-      homeVoiceEngine.stopSpeech();
-      const lang = homeVoiceEngine.resolveEffectiveLanguage();
-      const offQuip =
-        lang === 'bn'
-          ? 'আচ্ছা, মাইক বন্ধ করলাম। দরকার হলে আবার কানে ডাবল ট্যাপ করিস!'
-          : 'Mic off! Double-tap my ear anytime you wanna talk!';
-      this.pendingQuip = offQuip;
-      this.saveMemory();
-      return offQuip;
-    }
-
-    this.setListening(true);
-    this.energyPulse = 1;
-    const spoke = homeVoiceEngine.speakCategory('mic_listening', {
-      force: true,
-      onComplete: onPromptComplete,
-    });
-    const lang = homeVoiceEngine.resolveEffectiveLanguage();
-    const quip =
-      spoke?.text ??
-      (lang === 'bn' ? 'আমি শুনছি, বল!' : "I'm listening, go ahead!");
-    this.pendingQuip = quip;
-    this.saveMemory();
-    return quip;
   }
 
   async askCharacterAI(
@@ -634,6 +546,7 @@ class HomeCharacterBrain {
     lang: ResolvedVoiceLang;
     emotion: EyeMood;
     pose: HomeBehaviourId;
+    assetId: string | null;
   }> {
     if (playerName?.trim()) {
       this.playerName = playerName.trim();
@@ -660,11 +573,16 @@ class HomeCharacterBrain {
         ...this.memory.conversationHistory,
         { role: 'player' as const, text: clean, lang: effectiveLang, timestamp: now },
       ].slice(-10);
+      offlineMemoryStore.recordConversationTurn({
+        role: 'player',
+        text: clean,
+        lang: effectiveLang,
+      });
       this.saveMemory();
     }
 
     if (clean.length > 0) {
-      const aiReply = await this.fetchAIReply({
+      const aiReply = await this.fetchOfflineAIReply({
         trigger: 'player_question',
         lang: effectiveLang,
         playerSpeech: clean,
@@ -678,11 +596,11 @@ class HomeCharacterBrain {
           lang: effectiveLang,
           emotion: aiReply.emotion,
           pose: aiReply.pose,
+          assetId: aiReply.mappedAssetId,
         };
       }
     }
 
-    // Graceful offline / fallback conversational reply using informal "তুই" style
     const localReply = this.generateConversationalReply(clean, this.playerName);
     const line = selectHomeVoiceDialogue('chat_reply', [localReply.mappedLineId]);
     const emotion = line.emotion;
@@ -692,6 +610,7 @@ class HomeCharacterBrain {
       lang: localReply.lang,
       emotion,
       pose,
+      assetId: localReply.mappedLineId,
     };
   }
 
@@ -836,9 +755,9 @@ class HomeCharacterBrain {
           en: 'Alright, I hear you loud and clear!',
         },
         {
-          id: 'mic_ask_me',
-          bn: 'তুই কি আমাকে কোনো প্রশ্ন করতে চাস?',
-          en: 'Hey, got something you wanna ask me?',
+          id: 'idle_question_prompt',
+          bn: 'কী ভাবছিস বল তো?',
+          en: 'What are you plotting right now?',
         },
         {
           id: 'chat_trap_tip',
@@ -857,11 +776,6 @@ class HomeCharacterBrain {
           id: 'chat_haha',
           bn: 'হাহা! এটা আবার কী বললি রে!',
           en: 'Haha! What on earth did you just say?!',
-        },
-        {
-          id: 'mic_listen_2',
-          bn: 'বল, কী বলতে চাস?',
-          en: 'Talk to me, what do you wanna say?',
         },
         {
           id: 'chat_lets_play',
@@ -930,27 +844,16 @@ class HomeCharacterBrain {
   }
 
   private selectNextAutonomousBehaviour(): void {
-    if (this.listening) {
-      this.activateBehaviour('head_tilt_ponder', 4.0, 'curious');
-      return;
-    }
-
     const traits = this.memory.traits;
     const recentIdle = this.memory.recentIdleBehaviours;
     const lastIdle = recentIdle[recentIdle.length - 1];
 
-    // If nobody interacted for > 9.5s, trigger a spontaneous AI funny comment
+    // If nobody interacted for > 9.5s, trigger a spontaneous offline funny comment
     if (this.noInputSeconds > 9.5 && lastIdle !== 'bored_sigh') {
       this.activateBehaviour('bored_sigh', 3.4, 'curious');
       if (this.boredQuipCooldown <= 0) {
         this.boredQuipCooldown = 14.0;
-        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-          const spoke = homeVoiceEngine.speakCategory('idle');
-          this.pendingQuip =
-            spoke?.text ?? BORED_QUIPS[Math.floor(Math.random() * BORED_QUIPS.length)];
-        } else {
-          void this.triggerAIReaction('spontaneous', 'idle');
-        }
+        void this.triggerAIReaction('spontaneous', 'idle');
       }
       return;
     }
@@ -1023,13 +926,7 @@ class HomeCharacterBrain {
 
     if (chosen.id === 'funny_idle' && Math.random() > 0.65 && this.boredQuipCooldown <= 0) {
       this.boredQuipCooldown = 14.0;
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        const spoke = homeVoiceEngine.speakCategory('idle');
-        this.pendingQuip =
-          spoke?.text ?? FUNNY_QUIPS[Math.floor(Math.random() * FUNNY_QUIPS.length)];
-      } else {
-        void this.triggerAIReaction('spontaneous', 'idle');
-      }
+      void this.triggerAIReaction('spontaneous', 'idle');
     }
   }
 
@@ -1049,14 +946,11 @@ class HomeCharacterBrain {
         reactTimer: 0,
         reactDuration: 1,
         popScale: 1,
-        isListening: false,
         quip: null,
       };
     }
 
-    if (!this.listening) {
-      this.noInputSeconds += dt;
-    }
+    this.noInputSeconds += dt;
     this.behaviourTimer += dt;
     this.transitionTimer = Math.min(this.transitionDuration, this.transitionTimer + dt);
     this.boredQuipCooldown = Math.max(0, this.boredQuipCooldown - dt);
@@ -1077,14 +971,7 @@ class HomeCharacterBrain {
     let lookOffsetY = 0;
     let popScale = 1;
 
-    if (this.listening) {
-      idlePersonality = 'head_tilt';
-      eyeMood = 'curious';
-      headTiltOffset = 0.09 + Math.sin(elapsed * 2.2) * 0.03;
-      lookOffsetY = -0.25;
-      popScale = 1 + Math.sin(elapsed * 4.5) * 0.015;
-    } else {
-      switch (this.currentBehaviour) {
+    switch (this.currentBehaviour) {
         case 'look_left_right':
           idlePersonality = 'look_around';
           eyeMood = 'curious';
@@ -1146,7 +1033,6 @@ class HomeCharacterBrain {
           eyeMood = 'excited';
           popScale = 1 + Math.sin(tNorm * Math.PI) * 0.055;
           break;
-      }
     }
 
     const quip = this.consumeQuip();
@@ -1158,14 +1044,13 @@ class HomeCharacterBrain {
       eyeMood,
       idlePersonality,
       personalityBlend: blend,
-      energyPulse: this.listening ? Math.max(0.45, this.energyPulse) : this.energyPulse,
+      energyPulse: this.energyPulse,
       headTiltOffset,
       lookOffsetX,
       lookOffsetY,
       reactTimer: this.behaviourTimer,
       reactDuration: this.behaviourDuration,
       popScale,
-      isListening: this.listening,
       quip,
     };
   }

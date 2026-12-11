@@ -435,8 +435,8 @@ export function FinalVictoryModal({
           বস জয় করলি, <span className="text-[#22ff88]">{playerName}</span>!
         </h3>
         <p className="relative text-sm text-zinc-300 mt-1.5">
-          অবিশ্বাস্য! প্রথম ২০টি লেভেলের সব ফাঁদ পেরিয়েছিস—কিন্তু আসল{' '}
-          <strong className="text-[#a855f7]">অনন্ত জগৎ (লেভেল ২১+)</strong> এখন তোর জন্য অপেক্ষা করছে!
+          অবিশ্বাস্য! প্রথম ২০টি লেভেলের সব ফাঁদ পেরিয়েছিস—এবার{' '}
+          <strong className="text-[#a855f7]">লেভেল ২১–৫০ ও অনন্ত জগৎ</strong> তোর জন্য অপেক্ষা করছে!
         </p>
 
         <div className="relative mt-4 grid grid-cols-3 gap-3 text-center">
@@ -463,7 +463,7 @@ export function FinalVictoryModal({
             className="w-full py-3.5 px-5 rounded-xl bg-gradient-to-r from-[#22ff88] via-[#4ade80] to-[#facc15] hover:brightness-110 active:scale-[0.98] text-[#08080c] font-extrabold text-base flex items-center justify-center gap-2 transition-all cursor-pointer whitespace-nowrap"
           >
             <InfinityIcon className="w-5 h-5" />
-            <span>অনন্ত মোড চালাও (লেভেল ২১+)</span>
+            <span>পরবর্তী অধ্যায় চালাও (লেভেল ২১+)</span>
           </button>
 
           <div className="flex flex-col sm:flex-row gap-2.5">

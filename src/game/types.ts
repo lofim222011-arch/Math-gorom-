@@ -334,7 +334,61 @@ export type OpticalIllusionType =
   | 'false_exit_visual'
   | 'perspective_rotation'
   | 'shadow_movement'
-  | 'visual_scale';
+  | 'visual_scale'
+  | 'fake_moving_platform'
+  | 'deceptive_anim'
+  | 'platform_resizing'
+  | 'fake_finish_effect'
+  | 'illusion_transition';
+
+export type PrankDifficultyTier = 1 | 2 | 3;
+
+export type DynamicSizeMode =
+  | 'normal'
+  | 'giant_2x'
+  | 'titan_3x'
+  | 'tiny'
+  | 'alternate_chaos'
+  | 'fake_morph';
+
+export type ExtremePhysicsPrankId =
+  | 'gravity_flip'
+  | 'super_jump'
+  | 'tiny_jump'
+  | 'slippery_ground'
+  | 'sticky_ground'
+  | 'air_control_prank'
+  | 'bounce_floor'
+  | 'fake_landing'
+  | 'speed_burst'
+  | 'slow_motion'
+  | 'invisible_platform'
+  | 'fake_physics_recovery';
+
+export type AirControlPrankMode = 'normal' | 'sluggish' | 'inverted_air';
+
+export type ExtremeTrapTier = 'NORMAL' | 'HARD' | 'INSANE';
+
+export type EvolvedTrapKind =
+  | 'phantom_floor'
+  | 'mimic_platform'
+  | 'shadow_trap'
+  | 'reverse_platform'
+  | 'teleport_trap'
+  | 'fake_exit_trap'
+  | 'elastic_floor'
+  | 'vanishing_bridge'
+  | 'clone_decoy'
+  | 'gravity_switch_trap'
+  | 'morphing_wall'
+  | 'delayed_collapse';
+
+export type TrapCombinationId =
+  | 'phantom_plus_moving'
+  | 'fake_exit_plus_vanishing'
+  | 'gravity_plus_elastic'
+  | 'morph_wall_plus_reverse'
+  | 'mimic_plus_collapse';
 
 export type PhysicsPrankFlavor =
   | 'low_gravity'
@@ -392,7 +446,13 @@ export type PlatformKind =
   | 'invisible_safe'
   | 'falling_trap'
   | 'fake_solid'
-  | 'hidden_hole';
+  | 'hidden_hole'
+  | 'phantom_floor'
+  | 'mimic_platform'
+  | 'elastic_floor'
+  | 'vanishing_bridge'
+  | 'morphing_wall'
+  | 'delayed_collapse';
 
 export type PlatformPhysicsVariant =
   | 'normal'
@@ -428,7 +488,7 @@ export interface PlatformDef {
   phaseOffset?: number;
   // Teleport platform params
   teleportInterval?: number;
-  // Temporary safe phasing platform params
+  // Temporary safe / vanishing bridge phasing platform params
   activeDuration?: number;
   offDuration?: number;
   isSecret?: boolean;
@@ -443,6 +503,17 @@ export interface PlatformDef {
   moveDelaySec?: number;
   timedShiftDelaySec?: number;
   illusionType?: OpticalIllusionType;
+  // Extreme Trap Evolution metadata
+  evolvedTrapTag?: EvolvedTrapKind;
+  mimicBehavior?: 'slide' | 'shrink' | 'phase';
+  bridgeGroupId?: string;
+  bridgeSegmentIdx?: number;
+  bridgeTotalSegments?: number;
+  morphAmplitudeX?: number;
+  morphAmplitudeY?: number;
+  morphSpeed?: number;
+  collapseReformSec?: number;
+  reversePattern?: boolean;
 }
 
 export type SpikeDirection = 'up' | 'down' | 'left' | 'right';

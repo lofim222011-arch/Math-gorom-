@@ -60,10 +60,10 @@ export interface MascotRenderParams {
   isSurprised?: boolean;
   landingImpact?: number; // 0..1 landing squash factor
   mouthOpen?: number; // 0..1 Home Screen speech lip-sync factor
-  isListening?: boolean; // Ear double-tap microphone active state
   victoryStyle?: VictoryAnimationStyle;
   victoryTime?: number;
   pointDirection?: 1 | -1;
+  worldScale?: number;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -109,13 +109,14 @@ export function drawMascotCharacter(
     isSurprised = false,
     landingImpact = 0,
     mouthOpen = 0,
-    isListening = false,
     victoryStyle,
     victoryTime = 0,
     pointDirection = -1,
+    worldScale = 1,
   } = p;
 
   const pulse = clamp(energyPulse, 0, 1);
+  const safeWorldScale = clamp(worldScale, 0.35, 3.2);
 
   // 1. Funny Defeat Reaction (brief surprise hop -> spin + dizzy stars + comic shell)
   if (animState === 'defeat') {
@@ -125,7 +126,8 @@ export function drawMascotCharacter(
     const alpha = Math.max(0, 1 - Math.max(0, deathTimer - 0.48) * 2.3);
 
     ctx.save();
-    ctx.translate(x, y - 18 - hopY);
+    ctx.translate(x, y - 18 * safeWorldScale - hopY);
+    ctx.scale(safeWorldScale, safeWorldScale);
     ctx.globalAlpha = alpha;
 
     // Dizzy orbiting stars
@@ -225,7 +227,7 @@ export function drawMascotCharacter(
     if (allowBloom) {
       ctx.strokeStyle = scarfCol;
       ctx.globalAlpha = 0.24 + pulse * 0.24;
-      ctx.lineWidth = 9.5 + pulse * 2;
+      ctx.lineWidth = (9.5 + pulse * 2) * safeWorldScale;
       ctx.beginPath();
       ctx.moveTo(scarfPoints[0].x, scarfPoints[0].y);
       for (let i = 1; i < scarfPoints.length; i++) {
@@ -237,7 +239,7 @@ export function drawMascotCharacter(
     // Dark armored cape base
     ctx.globalAlpha = 1;
     ctx.strokeStyle = '#2d0d1a';
-    ctx.lineWidth = 5.8;
+    ctx.lineWidth = 5.8 * safeWorldScale;
     ctx.beginPath();
     ctx.moveTo(scarfPoints[0].x, scarfPoints[0].y);
     for (let i = 1; i < scarfPoints.length; i++) {
@@ -247,7 +249,7 @@ export function drawMascotCharacter(
 
     // Glowing crimson/emerald energy stripe
     ctx.strokeStyle = scarfCol;
-    ctx.lineWidth = 3.2;
+    ctx.lineWidth = 3.2 * safeWorldScale;
     ctx.beginPath();
     ctx.moveTo(scarfPoints[0].x, scarfPoints[0].y);
     for (let i = 1; i < scarfPoints.length; i++) {
@@ -257,20 +259,21 @@ export function drawMascotCharacter(
 
     // Fine metallic energy thread
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
-    ctx.lineWidth = 0.9;
+    ctx.lineWidth = 0.9 * safeWorldScale;
     ctx.beginPath();
-    ctx.moveTo(scarfPoints[0].x, scarfPoints[0].y - 0.8);
+    ctx.moveTo(scarfPoints[0].x, scarfPoints[0].y - 0.8 * safeWorldScale);
     for (let i = 1; i < scarfPoints.length; i++) {
-      ctx.lineTo(scarfPoints[i].x, scarfPoints[i].y - 0.8);
+      ctx.lineTo(scarfPoints[i].x, scarfPoints[i].y - 0.8 * safeWorldScale);
     }
     ctx.stroke();
     ctx.restore();
   }
 
   // 3. Articulated Body Transform
+  const gravSign = gravityScale < 0 ? -1 : 1;
   ctx.save();
   ctx.translate(x, y);
-  ctx.scale(scaleX, scaleY * gravityScale);
+  ctx.scale(scaleX, scaleY * gravSign);
   ctx.rotate(leanAngle);
 
   // Soft Bloom Aura behind Mascot
@@ -550,51 +553,51 @@ export function drawMascotCharacter(
     const phase = runCycle * 13.8;
     const stride = Math.sin(phase);
     const lift = Math.abs(stride);
-    bobY = -lift * 3.6;
-    torsoPitch = Math.cos(phase) * 0.085;
+    bobY = -lift * 3.8;
+    torsoPitch = facing * 0.045 + Math.cos(phase) * 0.08;
     torsoSquashX = 1 + (1 - lift) * 0.04;
     torsoSquashY = 1 - (1 - lift) * 0.04;
-    leftLegAngle = stride * 0.56;
-    rightLegAngle = -stride * 0.56;
-    leftKneeBend = Math.max(0, -Math.cos(phase)) * 0.68;
-    rightKneeBend = Math.max(0, Math.cos(phase)) * 0.68;
-    leftArmAngle = -stride * 0.9;
-    rightArmAngle = stride * 0.9;
-    leftElbowBend = -facing * 0.72;
-    rightElbowBend = -facing * 0.72;
-    headPitch = Math.sin(phase) * 0.055;
+    leftLegAngle = stride * 0.6;
+    rightLegAngle = -stride * 0.6;
+    leftKneeBend = Math.max(0, -Math.cos(phase)) * 0.72;
+    rightKneeBend = Math.max(0, Math.cos(phase)) * 0.72;
+    leftArmAngle = -stride * 0.94;
+    rightArmAngle = stride * 0.94;
+    leftElbowBend = -facing * 0.76;
+    rightElbowBend = -facing * 0.76;
+    headPitch = Math.sin(phase) * 0.05;
   } else if (animState === 'slide_stop') {
-    // Dramatic foreground arrival skid stop with flared balance arms
-    const skidVib = Math.sin(time * 28) * 0.45;
-    bobY = 3.1 + skidVib * 0.4;
-    torsoPitch = -facing * 0.24;
-    torsoSquashX = 1.11;
-    torsoSquashY = 0.89;
-    leftLegAngle = facing * 0.68;
-    rightLegAngle = -facing * 0.42;
-    leftKneeBend = 0.26;
-    rightKneeBend = 0.65;
-    leftArmAngle = -facing * 1.18;
-    rightArmAngle = facing * 1.24;
-    leftElbowBend = -facing * 0.35;
-    rightElbowBend = facing * 0.35;
-    headPitch = facing * 0.11;
+    // Controlled Sigma-style foreground skid stop with braced knees & poised balance
+    const skidVib = Math.sin(time * 24) * 0.3;
+    bobY = 2.8 + skidVib * 0.35;
+    torsoPitch = -facing * 0.22;
+    torsoSquashX = 1.09;
+    torsoSquashY = 0.91;
+    leftLegAngle = facing * 0.64;
+    rightLegAngle = -facing * 0.44;
+    leftKneeBend = 0.28;
+    rightKneeBend = 0.62;
+    leftArmAngle = -facing * 1.02;
+    rightArmAngle = facing * 1.12;
+    leftElbowBend = -facing * 0.34;
+    rightElbowBend = facing * 0.34;
+    headPitch = facing * 0.09;
   } else if (animState === 'point_logo') {
-    // Confident pose pointing one gloved hand toward the revealed logo beside the character
+    // Sigma confident stance beside the logo, pointing one gloved hand smoothly at the title
     const pointDir = pointDirection ?? -1;
-    const wave = Math.sin(time * 5.2);
-    bobY = Math.sin(time * 3.6) * 1.15 - 0.6;
-    torsoPitch = pointDir * 0.05;
+    const wave = Math.sin(time * 4.2);
+    bobY = Math.sin(time * 3.1) * 0.95 - 0.5;
+    torsoPitch = pointDir * 0.045;
     torsoSquashX = 1.02;
     torsoSquashY = 0.99;
-    leftLegAngle = -0.14;
-    rightLegAngle = 0.18;
-    // Back arm rests playfully on hip; front arm points cleanly toward pointDir
-    leftArmAngle = facing * 0.88;
-    leftElbowBend = -facing * 1.28;
-    rightArmAngle = pointDir * 1.56 - facing * 0.28 + wave * 0.065;
-    rightElbowBend = -pointDir * 0.08;
-    headPitch = -pointDir * 0.1 + Math.sin(time * 2.6) * 0.035;
+    leftLegAngle = -0.15;
+    rightLegAngle = 0.19;
+    // Casual confident arm on hip; front arm points crisply toward the revealed logo
+    leftArmAngle = facing * 0.78;
+    leftElbowBend = -facing * 1.24;
+    rightArmAngle = pointDir * 1.52 - facing * 0.24 + wave * 0.045;
+    rightElbowBend = -pointDir * 0.06;
+    headPitch = -pointDir * 0.08 + Math.sin(time * 2.2) * 0.025;
   }
 
   // Energy pulse boosts chest & rim luminance
@@ -787,38 +790,18 @@ export function drawMascotCharacter(
   ctx.lineTo(6, -10.2);
   ctx.stroke();
 
-  // Side Metallic Ear Pods + Glowing Vents (+ live listening wave when mic active)
+  // Side Metallic Ear Pods + Glowing Vents
   const earX = -facing * 11.2 - (facing > 0 ? 0 : 2.6);
-  const earCenterX = earX + 1.4;
-  const earCenterY = -3.4;
   ctx.fillStyle = '#27273a';
-  ctx.strokeStyle = isListening ? '#22ff88' : '#a1a1aa';
-  ctx.lineWidth = isListening ? 1.15 : 0.8;
+  ctx.strokeStyle = '#a1a1aa';
+  ctx.lineWidth = 0.8;
   ctx.beginPath();
   ctx.roundRect(earX, -6.5, 2.8, 6.2, 1.2);
   ctx.fill();
   ctx.stroke();
 
-  const listenPulse = isListening ? 0.55 + 0.45 * Math.sin(time * 8.2) : 0;
-  ctx.fillStyle = isListening ? '#22ff88' : primaryGlow;
+  ctx.fillStyle = primaryGlow;
   ctx.fillRect(-facing * 10.5 - (facing > 0 ? 0 : 1.3), -4.5, 1.3, 2.4);
-
-  if (isListening) {
-    ctx.save();
-    for (let w = 0; w < 2; w++) {
-      const wavePhase = ((time * 1.9 + w * 0.5) % 1);
-      const waveRadius = 3.2 + wavePhase * 5.2;
-      const startAng = facing > 0 ? Math.PI * 0.68 : -Math.PI * 0.32;
-      const endAng = facing > 0 ? Math.PI * 1.32 : Math.PI * 0.32;
-      ctx.strokeStyle = '#22ff88';
-      ctx.globalAlpha = (1 - wavePhase) * (0.45 + listenPulse * 0.45);
-      ctx.lineWidth = 1.05;
-      ctx.beginPath();
-      ctx.arc(earCenterX, earCenterY, waveRadius, startAng, endAng);
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
 
   // Dark Recessed Visor Slit + Bevel Frame
   ctx.fillStyle = '#06060b';

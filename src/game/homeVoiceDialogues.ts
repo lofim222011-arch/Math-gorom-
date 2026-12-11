@@ -12,7 +12,6 @@ export type HomeDialogueCategory =
   | 'button_touch'
   | 'audio_toggle'
   | 'language_test'
-  | 'mic_listening'
   | 'chat_reply';
 
 export interface HomeVoiceLine {
@@ -29,7 +28,7 @@ export interface HomeVoiceLine {
 }
 
 export const HOME_VOICE_DIALOGUES: HomeVoiceLine[] = [
-  // Core Signature Informal Male-Friend Greetings ("তুই" style)
+  // Core Signature Informal Companion Greetings ("তুই" style, Original Sweet Voice)
   {
     id: 'core_came_to_play',
     category: 'greeting',
@@ -314,44 +313,6 @@ export const HOME_VOICE_DIALOGUES: HomeVoiceLine[] = [
     rateBn: 1.04,
     pitchBn: 1.0,
     rateEn: 1.05,
-    pitchEn: 1.0,
-  },
-
-  // Ear Double-Tap Microphone Listening Prompts
-  {
-    id: 'mic_listen_1',
-    category: 'mic_listening',
-    bn: 'আমি শুনছি, বল!',
-    en: "I'm listening, go ahead!",
-    emotion: 'curious',
-    poseHint: 'head_tilt_ponder',
-    rateBn: 1.03,
-    pitchBn: 1.0,
-    rateEn: 1.04,
-    pitchEn: 1.0,
-  },
-  {
-    id: 'mic_listen_2',
-    category: 'mic_listening',
-    bn: 'বল, কী বলতে চাস?',
-    en: 'Talk to me, what do you wanna say?',
-    emotion: 'curious',
-    poseHint: 'look_at_player',
-    rateBn: 1.03,
-    pitchBn: 1.0,
-    rateEn: 1.04,
-    pitchEn: 1.0,
-  },
-  {
-    id: 'mic_ask_me',
-    category: 'mic_listening',
-    bn: 'তুই কি আমাকে কোনো প্রশ্ন করতে চাস?',
-    en: 'Hey, got something you wanna ask me?',
-    emotion: 'curious',
-    poseHint: 'head_tilt_ponder',
-    rateBn: 1.02,
-    pitchBn: 1.0,
-    rateEn: 1.03,
     pitchEn: 1.0,
   },
 

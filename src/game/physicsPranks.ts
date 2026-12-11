@@ -62,31 +62,59 @@ export interface PlayerHorizontalStepInput {
   moveAxis: number;
   onGround: boolean;
   slippery: boolean;
+  sticky?: boolean;
+  speedMult?: number;
+  airControlMode?: 'normal' | 'sluggish' | 'inverted_air';
   tiltAngle: number;
   envWindX: number;
   dt: number;
 }
 
 export function computePlayerHorizontalVelocity(input: PlayerHorizontalStepInput): number {
-  const { pvx, moveAxis, onGround, slippery, tiltAngle, envWindX, dt } = input;
-  const moveDir = Math.abs(moveAxis) > 0.05 ? Math.sign(moveAxis) : 0;
+  const {
+    pvx,
+    moveAxis,
+    onGround,
+    slippery,
+    sticky = false,
+    speedMult = 1,
+    airControlMode = 'normal',
+    tiltAngle,
+    envWindX,
+    dt,
+  } = input;
+
+  const effectiveAxis = !onGround && airControlMode === 'inverted_air' ? -moveAxis : moveAxis;
+  const moveDir = Math.abs(effectiveAxis) > 0.05 ? Math.sign(effectiveAxis) : 0;
+  const stickyMult = onGround && sticky ? 0.48 : 1;
   const tiltDrift = onGround && Math.abs(tiltAngle) > 0.01 ? Math.sin(tiltAngle) * 260 : 0;
-  const windForce = envWindX * (onGround ? (slippery ? 0.42 : 0.24) : 0.72);
-  const targetVx = moveAxis * PHYSICS_CONSTANTS.MOVE_SPEED + windForce + tiltDrift;
+  const windForce = envWindX * (onGround ? (slippery ? 0.42 : sticky ? 0.1 : 0.24) : 0.72);
+  const targetVx = effectiveAxis * PHYSICS_CONSTANTS.MOVE_SPEED * speedMult * stickyMult + windForce + tiltDrift;
 
   let accel: number;
   let decel: number;
   if (onGround) {
-    accel = slippery ? PHYSICS_CONSTANTS.SLIPPERY_ACCEL : PHYSICS_CONSTANTS.GROUND_ACCEL;
-    decel = slippery ? PHYSICS_CONSTANTS.SLIPPERY_DECEL : PHYSICS_CONSTANTS.GROUND_DECEL;
+    accel = slippery
+      ? PHYSICS_CONSTANTS.SLIPPERY_ACCEL
+      : sticky
+        ? 1450
+        : PHYSICS_CONSTANTS.GROUND_ACCEL * Math.max(1, speedMult * 0.9);
+    decel = slippery
+      ? PHYSICS_CONSTANTS.SLIPPERY_DECEL
+      : sticky
+        ? 4400
+        : PHYSICS_CONSTANTS.GROUND_DECEL;
   } else {
-    accel = PHYSICS_CONSTANTS.AIR_ACCEL;
-    decel = PHYSICS_CONSTANTS.AIR_DECEL;
+    accel =
+      airControlMode === 'sluggish'
+        ? PHYSICS_CONSTANTS.AIR_ACCEL * 0.34
+        : PHYSICS_CONSTANTS.AIR_ACCEL * Math.max(1, speedMult * 0.85);
+    decel = airControlMode === 'sluggish' ? 280 : PHYSICS_CONSTANTS.AIR_DECEL;
   }
 
   // Smooth exponential-feeling responsiveness when reversing direction on non-slippery ground
   const reversing = moveDir !== 0 && Math.abs(pvx) > 40 && Math.sign(pvx) !== moveDir;
-  const effectiveAccel = reversing && !slippery ? accel * 1.28 : accel;
+  const effectiveAccel = reversing && !slippery && airControlMode !== 'sluggish' ? accel * 1.28 : accel;
   const rate = moveDir !== 0 ? effectiveAccel : decel;
 
   if (pvx < targetVx) {

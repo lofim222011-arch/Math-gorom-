@@ -1,8 +1,23 @@
 import { type CharacterAnimState } from './character';
 import { soundEngine } from './audio';
+import {
+  ensureGameplayVoiceRegistered,
+  releaseGameplayVoiceMemory,
+  stopGameplayVoice,
+} from './voice/GameplayVoiceAdapter';
 import { devilBrain } from './devilBrain';
 import { devilEvolution } from './devilEvolution';
 import { getEvolvedLevelFromCheckpoint, getLevel } from './levels';
+import {
+  ExtremePrankManager,
+  type ComputedExtremePhysicsState,
+} from './extremePrankManager';
+import {
+  ExtremeTrapEvolutionManager,
+  createDefaultEvolvedPlatformState,
+  type EvolvedPlatformState,
+  type TrapEvolutionEvent,
+} from './trapEvolution';
 import { OpticalIllusionEngine } from './opticalIllusions';
 import {
   FIXED_PHYSICS_DT,
@@ -95,6 +110,7 @@ interface RuntimePlatform extends PlatformDef {
   essential?: boolean;
   aiState?: TrapBrainState;
   physics: PlatformPhysicsRuntime;
+  evo: EvolvedPlatformState;
 }
 
 interface RuntimeHazard extends HazardDef {
@@ -123,6 +139,9 @@ interface RuntimeHazard extends HazardDef {
   scrapeCooldown: number;
   pendingDelayActive: boolean;
   pendingDelayTimer: number;
+  dropWobbleTimer?: number;
+  surgeActive?: boolean;
+  surgeTimer?: number;
   tacticMode?: TrapTacticMode;
   aiState?: TrapBrainState;
 }
@@ -161,8 +180,8 @@ export interface EngineCallbacks {
   onFinalVictory: () => void;
 }
 
-const PLAYER_W = 24;
-const PLAYER_H = 32;
+const BASE_PLAYER_W = 24;
+const BASE_PLAYER_H = 32;
 const MOVE_SPEED = 270;
 const JUMP_VEL = 560;
 const BASE_GRAVITY = 1450;
@@ -214,6 +233,8 @@ export class GameEngine {
   private runCycle = 0;
   private surpriseTimer = 0;
   private landAnimTimer = 0;
+  private sprintReactTimer = 0;
+  private fallReactTimer = 0;
   private victoryPoseActive = false;
   private victoryPoseTimer = 0;
   private victoryElapsed = 0;
@@ -263,13 +284,46 @@ export class GameEngine {
   private lastSafeGroundedPos = { x: 60, y: 420 };
   private isDestroyed = false;
 
-  // Fixed-timestep physics state & X.4 surface tracking
+  // Fixed-timestep physics state & X.4 / Extreme Prank surface tracking
   private physicsAccumulator = 0;
   private standingPlatform: RuntimePlatform | null = null;
   private carriedPlatformLast: RuntimePlatform | null = null;
   private activeGravityVariant: 'normal' | 'invert' | 'low_gravity' | 'high_gravity' | 'gravity_illusion' = 'normal';
   private iceSfxCooldown = 0;
   private prefersReducedMotion = false;
+  private prankManager = new ExtremePrankManager();
+  private trapEvolution = new ExtremeTrapEvolutionManager();
+  private charScale = 1;
+  private targetCharScale = 1;
+  private activeTimeScale = 1;
+  private hasActiveGravityZone = false;
+  private fakeLandingTimer = 0;
+  private extremeState: ComputedExtremePhysicsState = {
+    difficultyTier: 1,
+    sizeMode: 'normal',
+    targetCharScale: 1,
+    morphTelegraphActive: false,
+    morphPulsePhase: 0,
+    gravitySign: 1,
+    jumpMult: 1,
+    speedMult: 1,
+    slipperyGround: false,
+    stickyGround: false,
+    bounceFloor: false,
+    airControlMode: 'normal',
+    fakeLandingArmed: false,
+    timeScale: 1,
+    invisiblePlatformIds: [],
+    activeLabels: [],
+  };
+
+  private get pw(): number {
+    return Math.max(10, Math.round(BASE_PLAYER_W * this.charScale));
+  }
+
+  private get ph(): number {
+    return Math.max(14, Math.round(BASE_PLAYER_H * this.charScale));
+  }
 
   // Camera, Environmental Events & VFX state
   private camX = 0;
@@ -336,6 +390,7 @@ export class GameEngine {
       this.prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     }
 
+    ensureGameplayVoiceRegistered();
     this.bindInputs();
   }
 
@@ -406,6 +461,7 @@ export class GameEngine {
 
   destroy(): void {
     this.isDestroyed = true;
+    releaseGameplayVoiceMemory();
     this.stop();
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
@@ -551,6 +607,8 @@ export class GameEngine {
     this.runCycle = 0;
     this.surpriseTimer = 0;
     this.landAnimTimer = 0;
+    this.sprintReactTimer = 0;
+    this.fallReactTimer = 0;
     this.victoryPoseActive = false;
     this.victoryPoseTimer = 0;
     this.victoryElapsed = 0;
@@ -560,18 +618,18 @@ export class GameEngine {
     this.deathAnimTimer = 0;
     this.trail = [];
     this.scarfPoints = Array.from({ length: 5 }, (_, idx) => ({
-      x: this.px + PLAYER_W / 2 - idx * 4,
+      x: this.px + BASE_PLAYER_W / 2 - idx * 4,
       y: this.py + 8,
     }));
 
     // Snap camera immediately to clamped player spawn view
     this.camX = clamp(
-      this.px + PLAYER_W / 2 - VIEWPORT_WIDTH * 0.35,
+      this.px + BASE_PLAYER_W / 2 - VIEWPORT_WIDTH * 0.35,
       0,
       Math.max(0, this.worldWidth - VIEWPORT_WIDTH)
     );
     this.camY = clamp(
-      this.py + PLAYER_H / 2 - VIEWPORT_HEIGHT * 0.56,
+      this.py + BASE_PLAYER_H / 2 - VIEWPORT_HEIGHT * 0.56,
       0,
       Math.max(0, this.worldHeight - VIEWPORT_HEIGHT)
     );
@@ -584,8 +642,47 @@ export class GameEngine {
     this.standingPlatform = null;
     this.carriedPlatformLast = null;
     this.iceSfxCooldown = 0;
+    this.charScale = 1;
+    this.targetCharScale = 1;
+    this.activeTimeScale = 1;
+    this.hasActiveGravityZone = false;
+    this.fakeLandingTimer = 0;
+    this.prankManager.reset(this.currentLevel.id, this.isPhase2, this.deathsThisLevel);
+    this.extremeState = {
+      difficultyTier: this.prankManager.step(0, {
+        levelTime: 0,
+        playerX: this.px,
+        playerY: this.py,
+        playerVx: 0,
+        onGround: false,
+        inGravityZone: false,
+        hasOverheadCeiling: false,
+        headroomFactor: 3,
+        progressPct: 0,
+        platforms: [],
+        nearCheckpointId: null,
+        nearMidPlatformId: null,
+        enableIllusionTransition: false,
+      }).state.difficultyTier,
+      sizeMode: 'normal',
+      targetCharScale: 1,
+      morphTelegraphActive: false,
+      morphPulsePhase: 0,
+      gravitySign: 1,
+      jumpMult: 1,
+      speedMult: 1,
+      slipperyGround: false,
+      stickyGround: false,
+      bounceFloor: false,
+      airControlMode: 'normal',
+      fakeLandingArmed: false,
+      timeScale: 1,
+      invisiblePlatformIds: [],
+      activeLabels: [],
+    };
     this.physicsObjects = [];
     this.illusionEngine.reset();
+    this.trapEvolution.reset();
     this.cameraZoom = 1;
     this.targetZoom = 1;
     this.cameraZoomTimer = 0;
@@ -611,8 +708,26 @@ export class GameEngine {
     this.particlePool.clear();
     this.shockwavePool.clear();
 
-    this.authoritativePlatforms = src.platforms.map((p) => ({ ...p }));
-    this.platforms = src.platforms.map((p) => this.buildRuntimePlatform(p));
+    const attemptIdxInit = this.deathsThisLevel + 1;
+    const basePlatforms = src.platforms.map((p) => ({ ...p }));
+    const evoSetup = this.trapEvolution.configureForAttempt({
+      levelId: this.currentLevel.id,
+      attemptIndex: attemptIdxInit,
+      deathsThisLevel: this.deathsThisLevel,
+      isPhase2: this.isPhase2,
+      worldWidth: this.worldWidth,
+      worldHeight: this.worldHeight,
+      spawn: this.activeSpawn,
+      platforms: basePlatforms,
+      hazards: src.hazards,
+      doors: src.doors,
+    });
+    if (evoSetup.addedPlatforms.length > 0) {
+      basePlatforms.push(...evoSetup.addedPlatforms);
+    }
+
+    this.authoritativePlatforms = basePlatforms.map((p) => ({ ...p }));
+    this.platforms = basePlatforms.map((p) => this.buildRuntimePlatform(p));
 
     this.doors = src.doors.map((d) => ({
       ...d,
@@ -655,6 +770,9 @@ export class GameEngine {
         scrapeCooldown: 0,
         pendingDelayActive: false,
         pendingDelayTimer: 0,
+        dropWobbleTimer: 0,
+        surgeActive: false,
+        surgeTimer: 0,
         origX: h.x,
         origY: h.y,
         vx: 0,
@@ -829,8 +947,17 @@ export class GameEngine {
       atTeleportDest: false,
       chunkMin: chunkSpan.chunkMin,
       chunkMax: chunkSpan.chunkMax,
-      essential: p.kind === 'solid' && !p.activateOnTriggerId && !p.appearOnTriggerId,
+      essential:
+        (p.kind === 'solid' ||
+          p.kind === 'phantom_floor' ||
+          p.kind === 'elastic_floor' ||
+          p.kind === 'vanishing_bridge' ||
+          p.kind === 'mimic_platform' ||
+          p.kind === 'delayed_collapse') &&
+        !p.activateOnTriggerId &&
+        !p.appearOnTriggerId,
       physics: createDefaultPlatformPhysics(p),
+      evo: createDefaultEvolvedPlatformState(p),
     };
   };
 
@@ -1017,8 +1144,8 @@ export class GameEngine {
       this.totalTrolls += 1;
     }
 
-    const cx = this.px + PLAYER_W / 2;
-    const cy = this.py + PLAYER_H / 2;
+    const cx = this.px + this.pw / 2;
+    const cy = this.py + this.ph / 2;
     this.spawnShockwave(cx, cy, '#ff2e4c', 82);
     this.spawnParticles(cx, cy, '#ff2e4c', 22, 240, 'spark');
     this.spawnParticles(cx, cy, '#9d4edd', 14, 170, 'smoke');
@@ -1123,6 +1250,100 @@ export class GameEngine {
     this.targetZoom = fixed.targetZoom;
     this.scaleX = fixed.scaleX;
     this.scaleY = fixed.scaleY;
+    this.charScale = isFiniteNumber(this.charScale) ? clamp(this.charScale, 0.45, 3.0) : 1;
+    this.targetCharScale = isFiniteNumber(this.targetCharScale)
+      ? clamp(this.targetCharScale, 0.45, 3.0)
+      : 1;
+    this.activeTimeScale = isFiniteNumber(this.activeTimeScale)
+      ? clamp(this.activeTimeScale, 0.35, 1.5)
+      : 1;
+  }
+
+  private computeHeadroomScale(): number {
+    let minGapPx = 320;
+    const curW = this.pw;
+    for (const plat of this.platforms) {
+      if (plat.broken || !plat.active || plat.isPhasedOut || plat.kind === 'fake_solid') continue;
+      if (plat.kind === 'invisible_block' && !plat.revealed) continue;
+      if (this.px + curW <= plat.x + 2 || this.px >= plat.x + plat.w - 2) continue;
+      if (this.gravityScale >= 0) {
+        const platBot = plat.y + plat.h;
+        if (platBot <= this.py + 2) {
+          minGapPx = Math.min(minGapPx, this.py + this.ph - platBot - 4);
+        }
+      } else {
+        if (plat.y >= this.py + this.ph - 2) {
+          minGapPx = Math.min(minGapPx, plat.y - this.py - 4);
+        }
+      }
+    }
+    return clamp(minGapPx / BASE_PLAYER_H, 0.55, 3.1);
+  }
+
+  private hasOverheadCeiling(): boolean {
+    const cx = this.px + this.pw / 2;
+    for (const plat of this.platforms) {
+      if (plat.broken || !plat.active || plat.isPhasedOut || plat.kind === 'fake_solid') continue;
+      if (plat.kind === 'invisible_block' && !plat.revealed) continue;
+      if (plat.y + plat.h <= this.py - 8 && cx >= plat.x - 120 && cx <= plat.x + plat.w + 120) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private applyScaleStep(dt: number): void {
+    const prevScale = this.charScale;
+    let desired = this.targetCharScale;
+    if (desired > prevScale) {
+      const safeHeadroom = this.computeHeadroomScale();
+      desired = Math.min(desired, safeHeadroom);
+    }
+    const nextScale = prevScale + (desired - prevScale) * Math.min(1, dt * 11.5);
+    if (Math.abs(nextScale - prevScale) < 0.001) return;
+
+    const oldW = this.pw;
+    const oldH = this.ph;
+    const oldCx = this.px + oldW / 2;
+    const oldBottom = this.py + oldH;
+    const oldTop = this.py;
+
+    this.charScale = clamp(nextScale, 0.45, 3.0);
+    const newW = this.pw;
+    const newH = this.ph;
+    this.px = clamp(oldCx - newW / 2, 0, Math.max(0, this.worldWidth - newW));
+    this.py = this.gravityScale >= 0 ? oldBottom - newH : oldTop;
+
+    // Prevent getting stuck inside walls/floors/ceilings after scaling
+    for (const plat of this.platforms) {
+      if (
+        plat.broken ||
+        !plat.active ||
+        plat.isPhasedOut ||
+        plat.kind === 'fake_solid' ||
+        plat.kind === 'falling_trap'
+      ) {
+        continue;
+      }
+      if (plat.kind === 'invisible_block' && !plat.revealed) continue;
+      if (!this.aabb(this.px, this.py, newW, newH, plat.x, plat.y, plat.w, plat.h)) continue;
+
+      const penTop = this.py + newH - plat.y;
+      const penBot = plat.y + plat.h - this.py;
+      const penLeft = this.px + newW - plat.x;
+      const penRight = plat.x + plat.w - this.px;
+      const minPen = Math.min(penTop, penBot, penLeft, penRight);
+
+      if (minPen === penTop && penTop <= 36) {
+        this.py = plat.y - newH;
+      } else if (minPen === penBot && penBot <= 36) {
+        this.py = plat.y + plat.h;
+      } else if (minPen === penLeft) {
+        this.px = clamp(plat.x - newW, 0, this.worldWidth - newW);
+      } else if (minPen === penRight) {
+        this.px = clamp(plat.x + plat.w, 0, this.worldWidth - newW);
+      }
+    }
   }
 
   private update(dt: number): void {
@@ -1217,8 +1438,8 @@ export class GameEngine {
         this.px += this.pvx * dt * slowFactor * 0.35;
         this.pvx *= Math.pow(0.08, dt);
         this.pvy *= Math.pow(0.08, dt);
-        this.victoryFocusX = this.px + PLAYER_W / 2;
-        this.victoryFocusY = this.py + PLAYER_H / 2;
+        this.victoryFocusX = this.px + this.pw / 2;
+        this.victoryFocusY = this.py + this.ph / 2;
       }
 
       this.cameraZoom += (this.targetZoom - this.cameraZoom) * Math.min(1, dt * 4.4);
@@ -1272,6 +1493,7 @@ export class GameEngine {
         this.victoryPoseActive = false;
         this.victoryFlashAlpha = 0;
         this.paused = true;
+        stopGameplayVoice();
         if (win.isFinal) {
           this.callbacks.onFinalVictory();
         } else {
@@ -1359,11 +1581,115 @@ export class GameEngine {
       if (this.cameraZoomTimer <= 0) {
         this.targetZoom = 1;
       }
+    } else {
+      // Smooth dynamic camera framing for giant / tiny size transformations
+      if (this.charScale > 1.3) {
+        this.targetZoom = clamp(1 - (this.charScale - 1) * 0.085, 0.82, 1);
+      } else if (this.charScale < 0.72) {
+        this.targetZoom = 1.07;
+      } else {
+        this.targetZoom = 1;
+      }
     }
     this.cameraZoom += (this.targetZoom - this.cameraZoom) * Math.min(1, dt * 5.5);
 
+    // Step Intelligent Extreme Prank Manager (size morphs, 12 physics pranks, 3 difficulty tiers)
+    const cxNow = this.px + this.pw / 2;
+    const cyNow = this.py + this.ph / 2;
+    let nearCpId: string | null = null;
+    for (const cp of this.checkpoints) {
+      if (Math.hypot(cxNow - cp.x, cyNow - (cp.y - 20)) < 96) {
+        nearCpId = cp.id;
+        break;
+      }
+    }
+    let nearMidPlatId: string | null = null;
+    if (this.standingPlatform && this.standingPlatform.x > this.activeSpawn.x + 220) {
+      nearMidPlatId = this.standingPlatform.id;
+    }
+    const planX4 = devilBrain.getActivePrankPlanX4();
+    const prankStep = this.prankManager.step(dt, {
+      levelTime: this.levelTime,
+      playerX: this.px,
+      playerY: this.py,
+      playerVx: this.pvx,
+      onGround: this.onGround,
+      inGravityZone: this.hasActiveGravityZone,
+      hasOverheadCeiling: this.hasOverheadCeiling(),
+      headroomFactor: this.computeHeadroomScale(),
+      progressPct: this.computeProgressPct(),
+      platforms: this.platforms,
+      nearCheckpointId: nearCpId,
+      nearMidPlatformId: nearMidPlatId,
+      enableIllusionTransition: planX4.activeIllusions.includes('illusion_transition'),
+    });
+    this.extremeState = prankStep.state;
+    this.targetCharScale = this.extremeState.targetCharScale;
+    this.illusionEngine.setTemporaryInvisiblePlatforms(this.extremeState.invisiblePlatformIds);
+    this.applyScaleStep(dt);
+
+    for (const evt of prankStep.events) {
+      if (evt.kind === 'size_telegraph_start') {
+        soundEngine.playSizeMorph(Boolean(evt.grow), true);
+        this.spawnParticles(cxNow, cyNow, evt.color, 8, 95, 'spark');
+        this.spawnTag(cxNow, this.py - 14, evt.textBn, evt.color);
+      } else if (evt.kind === 'fake_morph_resolved') {
+        this.totalTrolls += 1;
+        soundEngine.playSizeMorph(false, true);
+        this.spawnShockwave(cxNow, cyNow, evt.color, 44);
+        this.spawnTag(cxNow, this.py - 16, evt.textBn, evt.color);
+      } else if (evt.kind === 'size_changed') {
+        this.totalTrolls += 1;
+        this.scaleX = evt.grow ? 1.28 : 0.72;
+        this.scaleY = evt.grow ? 0.76 : 1.3;
+        this.addShake(evt.grow ? 6 : 3);
+        soundEngine.playSizeMorph(Boolean(evt.grow), false);
+        this.spawnShockwave(cxNow, cyNow, evt.color, evt.grow ? 72 : 44);
+        this.spawnParticles(cxNow, cyNow, evt.color, 14, 155, 'spark');
+        this.spawnTag(cxNow, this.py - 18, evt.textBn, evt.color);
+        this.showTaunt(evt.textBn, 2.0);
+      } else if (evt.kind === 'size_restored') {
+        soundEngine.playSizeMorph(false, false);
+        this.spawnParticles(cxNow, cyNow, evt.color, 8, 90, 'spark');
+        this.spawnTag(cxNow, this.py - 14, evt.textBn, evt.color);
+      } else if (evt.kind === 'physics_prank_start' || evt.kind === 'fake_recovery_ambush') {
+        this.totalTrolls += 1;
+        if (evt.isSlowMo) {
+          soundEngine.playSlowMo(true);
+        } else if (evt.prankId === 'sticky_ground') {
+          soundEngine.playExtremePrank('sticky');
+        } else if (evt.prankId === 'speed_burst') {
+          soundEngine.playExtremePrank('turbo');
+        } else {
+          soundEngine.playExtremePrank('chaos');
+        }
+        this.addShake(4);
+        this.spawnShockwave(cxNow, cyNow, evt.color, 54);
+        this.spawnParticles(cxNow, cyNow, evt.color, 10, 130, 'spark');
+        this.spawnTag(cxNow, this.py - 18, evt.textBn, evt.color);
+        this.showTaunt(evt.textBn, 2.1);
+      } else if (evt.kind === 'fake_recovery_start') {
+        soundEngine.playExtremePrank('fake');
+        this.spawnTag(cxNow, this.py - 16, evt.textBn, evt.color);
+      } else if (evt.kind === 'physics_prank_end' && evt.isSlowMo) {
+        soundEngine.playSlowMo(false);
+        this.spawnTag(cxNow, this.py - 14, evt.textBn, evt.color);
+      } else if (evt.kind === 'illusion_transition_flash') {
+        this.totalTrolls += 1;
+        this.levelTransitionAlpha = 0.68;
+        this.chromaticTimer = 0.34;
+        this.addShake(7);
+        soundEngine.playGlitchTransition();
+        this.spawnTag(cxNow, this.py - 20, evt.textBn, evt.color);
+        this.showTaunt(evt.textBn, 2.2);
+      }
+    }
+
+    // Slow-motion smooth time scaling
+    this.activeTimeScale += (this.extremeState.timeScale - this.activeTimeScale) * Math.min(1, dt * 10);
+
     // Fixed-Timestep 120Hz Physics Accumulator (deterministic across 60Hz/90Hz/120Hz devices)
-    this.physicsAccumulator = Math.min(0.1, this.physicsAccumulator + dt);
+    this.physicsAccumulator = Math.min(0.1, this.physicsAccumulator + dt * this.activeTimeScale);
     while (this.physicsAccumulator >= FIXED_PHYSICS_DT) {
       this.physicsAccumulator -= FIXED_PHYSICS_DT;
       this.stepSimulationFixed(FIXED_PHYSICS_DT, visWindow);
@@ -1382,8 +1708,8 @@ export class GameEngine {
       time: this.elapsedTime,
       dt,
       camX: this.camX,
-      playerX: this.px + PLAYER_W / 2,
-      playerY: this.py + PLAYER_H / 2,
+      playerX: this.px + this.pw / 2,
+      playerY: this.py + this.ph / 2,
       platforms: this.platforms,
       graphics: this.graphics,
       screenShakeEnabled: this.screenShakeEnabled,
@@ -1395,17 +1721,23 @@ export class GameEngine {
       soundEngine.playIllusionReveal();
       this.spawnShockwave(fe.x + fe.w / 2, fe.y + fe.h / 2, '#38bdf8', 54);
       this.spawnParticles(fe.x + fe.w / 2, fe.y + fe.h / 2, '#e879f9', 10, 120, 'spark');
-      this.spawnTag(fe.x + fe.w / 2, fe.y - 12, 'নকল দরজা! ধোঁকা 😂', '#38bdf8');
+      this.spawnTag(
+        fe.x + fe.w / 2,
+        fe.y - 12,
+        fe.isFakeFinishRibbon ? 'ভুয়া ফিনিশ লাইন! 😂' : 'নকল দরজা! ধোঁকা 😂',
+        '#38bdf8'
+      );
     }
 
-    // Smooth 2D World Camera Tracking with lookahead (safely finite-guarded)
+    // Smooth 2D World Camera Tracking with lookahead & size adaptation
+    const giantCamBias = this.charScale > 1.3 ? (this.charScale - 1) * 14 : 0;
     const targetCamX = clamp(
-      this.px + PLAYER_W / 2 - VIEWPORT_WIDTH * 0.42 + this.facing * 45,
+      this.px + this.pw / 2 - VIEWPORT_WIDTH * 0.42 + this.facing * 45,
       0,
       Math.max(0, this.worldWidth - VIEWPORT_WIDTH)
     );
     const targetCamY = clamp(
-      this.py + PLAYER_H / 2 - VIEWPORT_HEIGHT * 0.56,
+      this.py + this.ph / 2 - VIEWPORT_HEIGHT * 0.56 - giantCamBias,
       0,
       Math.max(0, this.worldHeight - VIEWPORT_HEIGHT)
     );
@@ -1416,22 +1748,25 @@ export class GameEngine {
     this.scaleX += (1 - this.scaleX) * Math.min(1, dt * 14);
     this.scaleY += (1 - this.scaleY) * Math.min(1, dt * 14);
 
-    // Scarf physics chain update
+    // Scarf physics chain update (scales cleanly with charScale)
     if (this.scarfPoints.length > 0) {
-      this.scarfPoints[0].x = this.px + PLAYER_W / 2 - this.facing * 4;
-      this.scarfPoints[0].y = this.gravityScale > 0 ? this.py + 10 : this.py + PLAYER_H - 10;
+      this.scarfPoints[0].x = this.px + this.pw / 2 - this.facing * 4 * this.charScale;
+      this.scarfPoints[0].y =
+        this.gravityScale > 0
+          ? this.py + 10 * this.charScale
+          : this.py + this.ph - 10 * this.charScale;
       for (let i = 1; i < this.scarfPoints.length; i++) {
         const prev = this.scarfPoints[i - 1];
         const curr = this.scarfPoints[i];
-        const targetX = prev.x - this.facing * 5.5;
-        const targetY = prev.y + Math.sin(this.elapsedTime * 10 + i) * 1.4;
+        const targetX = prev.x - this.facing * 5.5 * this.charScale;
+        const targetY = prev.y + Math.sin(this.elapsedTime * 10 + i) * 1.4 * this.charScale;
         curr.x += (targetX - curr.x) * Math.min(1, dt * 18);
         curr.y += (targetY - curr.y) * Math.min(1, dt * 18);
       }
     }
 
     // Trail update
-    this.trail.push({ x: this.px + PLAYER_W / 2, y: this.py + PLAYER_H / 2 });
+    this.trail.push({ x: this.px + this.pw / 2, y: this.py + this.ph / 2 });
     if (this.trail.length > 9) this.trail.shift();
 
     // Run World Integrity Monitor check on active viewport terrain
@@ -1453,7 +1788,88 @@ export class GameEngine {
     }
   }
 
+  private handleTrapEvolutionEvents(events: TrapEvolutionEvent[]): void {
+    for (const evt of events) {
+      if (evt.kind === 'phantom_vanish') {
+        this.totalTrolls += 1;
+        soundEngine.playPhantomVanish(false);
+        this.spawnShockwave(evt.x, evt.y, evt.color, 44);
+        this.spawnParticles(evt.x, evt.y, evt.color, 10, 120, 'smoke');
+        this.spawnTag(evt.x, evt.y - 12, evt.textBn, evt.color);
+      } else if (evt.kind === 'phantom_reappear') {
+        soundEngine.playPhantomVanish(true);
+        this.spawnParticles(evt.x, evt.y, evt.color, 6, 80, 'spark');
+      } else if (evt.kind === 'mimic_trigger') {
+        this.totalTrolls += 1;
+        soundEngine.playMimicSnap();
+        this.addShake(4);
+        this.spawnShockwave(evt.x, evt.y, evt.color, 46);
+        this.spawnParticles(evt.x, evt.y, evt.color, 10, 130, 'spark');
+        this.spawnTag(evt.x, evt.y - 14, evt.textBn, evt.color);
+      } else if (evt.kind === 'shadow_lock') {
+        soundEngine.playTrapActivate();
+        this.spawnTag(evt.x, evt.y - 26, evt.textBn, evt.color);
+      } else if (evt.kind === 'shadow_strike') {
+        this.totalTrolls += 1;
+        soundEngine.playShadowStrike();
+        this.addShake(7);
+        this.spawnShockwave(evt.x, evt.y, evt.color, 64);
+        this.spawnParticles(evt.x, evt.y, '#a855f7', 16, 175, 'spark');
+      } else if (evt.kind === 'teleport_warp') {
+        this.totalTrolls += 1;
+        soundEngine.playTeleport();
+        this.chromaticTimer = 0.24;
+        this.addShake(5);
+        this.spawnShockwave(evt.x, evt.y, evt.color, 54);
+        if (evt.destX !== undefined && evt.destY !== undefined) {
+          this.spawnShockwave(evt.destX + 12, evt.destY + 16, '#a855f7', 54);
+          this.spawnParticles(evt.destX + 12, evt.destY + 16, evt.color, 14, 145, 'spark');
+          this.spawnTag(evt.destX + 12, evt.destY - 16, evt.textBn, evt.color);
+        }
+      } else if (evt.kind === 'fake_exit_ambush') {
+        this.totalTrolls += 1;
+        soundEngine.playFakeExitAmbush();
+        this.chromaticTimer = 0.36;
+        this.addShake(8);
+        this.spawnShockwave(evt.x, evt.y + 20, '#ff2e4c', 82);
+        this.spawnParticles(evt.x, evt.y + 20, '#ff2e4c', 18, 190, 'spark');
+        this.spawnTag(evt.x, evt.y - 16, evt.textBn, '#ff2e4c');
+        this.showTaunt('ওটা আসল দরজা ছিল না! সাবধানে!', 2.3);
+      } else if (evt.kind === 'clone_shatter') {
+        this.totalTrolls += 1;
+        soundEngine.playCloneShatter();
+        this.spawnParticles(evt.x, evt.y, evt.color, 12, 135, 'spark');
+        this.spawnTag(evt.x, evt.y - 12, evt.textBn, evt.color);
+      } else if (evt.kind === 'gravity_switch_flip') {
+        this.totalTrolls += 1;
+        soundEngine.playGravityField('invert');
+        this.spawnShockwave(evt.x, evt.y, evt.color, 58);
+        this.spawnTag(evt.x, evt.y - 18, evt.textBn, evt.color);
+      } else if (evt.kind === 'gravity_switch_end') {
+        soundEngine.playGravityField('normal');
+      } else if (evt.kind === 'morph_wall_shift') {
+        soundEngine.playMorphWallShift();
+      } else if (evt.kind === 'delayed_collapse_crack') {
+        soundEngine.playPlatformCreak();
+        this.spawnParticles(evt.x, evt.y, '#f59e0b', 6, 75, 'debris');
+        this.spawnTag(evt.x, evt.y - 12, evt.textBn, evt.color);
+      } else if (evt.kind === 'delayed_collapse_break') {
+        this.totalTrolls += 1;
+        soundEngine.playFloorBreak();
+        this.addShake(5);
+        this.spawnShockwave(evt.x, evt.y, '#ff2e4c', 52);
+        this.spawnParticles(evt.x, evt.y, '#9a4c2a', 14, 165, 'debris');
+      } else if (evt.kind === 'delayed_collapse_reform') {
+        this.spawnParticles(evt.x, evt.y, '#22d3ee', 8, 95, 'spark');
+      }
+    }
+  }
+
   private stepSimulationFixed(dt: number, visWindow: WorldVisibilityWindow): void {
+    const evoEvents: TrapEvolutionEvent[] = [];
+    const playerCxInit = this.px + this.pw / 2;
+    const playerCyInit = this.py + this.ph / 2;
+
     // Update platforms in active chunks (never unload essential terrain)
     for (const plat of this.platforms) {
       if (plat.revealFlash > 0) {
@@ -1462,7 +1878,7 @@ export class GameEngine {
       if (plat.teleportFlash > 0) {
         plat.teleportFlash = Math.max(0, plat.teleportFlash - dt);
       }
-      if (plat.broken) continue;
+      if (plat.broken && plat.kind !== 'delayed_collapse') continue;
       if (
         !this.visibilityManager.isEntityInActiveWindow(
           plat.chunkMin,
@@ -1482,7 +1898,7 @@ export class GameEngine {
 
       const playerStandingHere = this.onGround && this.standingPlatform === plat;
       const offsetNorm = clamp(
-        (this.px + PLAYER_W / 2 - (plat.x + plat.w / 2)) / Math.max(12, plat.w * 0.5),
+        (this.px + this.pw / 2 - (plat.x + plat.w / 2)) / Math.max(12, plat.w * 0.5),
         -1,
         1
       );
@@ -1495,6 +1911,16 @@ export class GameEngine {
         soundEngine.playPlatformCreak();
         this.spawnTag(plat.x + plat.w / 2, plat.y - 14, 'সরে যাচ্ছে!', '#f59e0b');
       }
+
+      this.trapEvolution.stepEvolvedPlatform(
+        plat,
+        playerStandingHere,
+        playerCxInit,
+        playerCyInit,
+        dt,
+        evoEvents
+      );
+      if (plat.broken) continue;
 
       if (plat.physics.physicsVariant === 'timed_shift' && plat.physics.timedShiftStarted) {
         const prevY = plat.y;
@@ -1519,19 +1945,26 @@ export class GameEngine {
           plat.vx = clamp((plat.x - prevX) / Math.max(dt, 0.001), -480, 480);
           plat.vy = clamp((plat.y - prevY) / Math.max(dt, 0.001), -480, 480);
 
-          if (plat.reverseOnMid && !plat.reversedMid && Math.abs(t - 0.5) < 0.08 && this.onGround) {
-            const onThis =
-              this.px + PLAYER_W > plat.x &&
-              this.px < plat.x + plat.w &&
-              Math.abs(this.py + PLAYER_H - plat.y) < 6;
-            if (onThis) {
+          if (
+            (plat.reverseOnMid || plat.reversePattern) &&
+            !plat.reversedMid &&
+            Math.abs(t - 0.5) < 0.14
+          ) {
+            const nearOrOnThis =
+              this.px + this.pw + 18 > plat.x &&
+              this.px - 18 < plat.x + plat.w &&
+              Math.abs(this.py + this.ph - plat.y) < (plat.reversePattern ? 42 : 6) &&
+              (plat.reversePattern || this.onGround);
+            if (nearOrOnThis) {
               plat.reversedMid = true;
-              plat.phase += 1.6;
+              plat.phase += 1.65;
               devilBrain.notifyTrapTriggered(plat.id, this.elapsedTime);
               soundEngine.playTrapActivate();
               this.spawnShockwave(plat.x + plat.w / 2, plat.y, '#a855f7', 50);
               this.spawnTag(plat.x + plat.w / 2, plat.y - 16, 'হঠাৎ উল্টো!', '#a855f7');
             }
+          } else if (plat.reversePattern && plat.reversedMid && (t < 0.06 || t > 0.94)) {
+            plat.reversedMid = false;
           }
         }
       }
@@ -1599,7 +2032,7 @@ export class GameEngine {
       if (plat.kind === 'falling_trap') {
         if (!plat.falling) {
           const playerUnder =
-            this.px + PLAYER_W > plat.x - 10 &&
+            this.px + this.pw > plat.x - 10 &&
             this.px < plat.x + plat.w + 10 &&
             this.py > plat.y &&
             this.py - plat.y < 320;
@@ -1615,7 +2048,12 @@ export class GameEngine {
         } else {
           plat.fallVy += 920 * dt;
           plat.y += plat.fallVy * dt;
-          if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, plat.x, plat.y, plat.w, plat.h)) {
+          if (plat.y > this.worldHeight + 120) {
+            plat.broken = true;
+            plat.active = false;
+            plat.falling = false;
+            plat.fallVy = 0;
+          } else if (this.aabb(this.px, this.py, this.pw, this.ph, plat.x, plat.y, plat.w, plat.h)) {
             this.triggerDeath('falling_trap', true, plat.id, plat.kind);
             return;
           }
@@ -1624,20 +2062,24 @@ export class GameEngine {
 
       if (plat.kind === 'invisible_safe') {
         const dist = Math.hypot(
-          this.px + PLAYER_W / 2 - (plat.x + plat.w / 2),
-          this.py + PLAYER_H / 2 - (plat.y + plat.h / 2)
+          this.px + this.pw / 2 - (plat.x + plat.w / 2),
+          this.py + this.ph / 2 - (plat.y + plat.h / 2)
         );
         plat.shimmerAlpha = dist < 175 ? Math.max(0.18, (1 - dist / 175) * 0.62) : 0.06;
       }
     }
 
-    // Check gravity zones (supports invert, low_gravity, high_gravity, gravity_illusion)
-    let activeGrav = 1;
-    let activeVariant: 'normal' | 'invert' | 'low_gravity' | 'high_gravity' | 'gravity_illusion' = 'normal';
-    const pcx = this.px + PLAYER_W / 2;
-    const pcy = this.py + PLAYER_H / 2;
+    // Check gravity zones (authoritative zones override gravity_flip / switch pranks cleanly)
+    const evoGrav = this.trapEvolution.getActiveGravityOverride();
+    let activeGrav: number = evoGrav < 0 ? -1 : this.extremeState.gravitySign;
+    let activeVariant: 'normal' | 'invert' | 'low_gravity' | 'high_gravity' | 'gravity_illusion' =
+      activeGrav < 0 ? 'invert' : 'normal';
+    let inZone = false;
+    const pcx = this.px + this.pw / 2;
+    const pcy = this.py + this.ph / 2;
     for (const gz of this.gravityZones) {
       if (pcx >= gz.x && pcx <= gz.x + gz.w && pcy >= gz.y && pcy <= gz.y + gz.h) {
+        inZone = true;
         activeGrav = gz.gravityScale;
         activeVariant =
           gz.variant ??
@@ -1650,6 +2092,7 @@ export class GameEngine {
                 : 'gravity_illusion');
       }
     }
+    this.hasActiveGravityZone = inZone;
     if (activeGrav !== this.gravityScale || activeVariant !== this.activeGravityVariant) {
       this.gravityScale = activeGrav;
       this.activeGravityVariant = activeVariant;
@@ -1677,6 +2120,34 @@ export class GameEngine {
       this.pushHud(true);
     }
 
+    // Delayed Fake-Landing prank resolution (fires 160ms after appearing to land normally!)
+    if (this.fakeLandingTimer > 0) {
+      this.fakeLandingTimer -= dt;
+      if (this.fakeLandingTimer <= 0) {
+        this.fakeLandingTimer = 0;
+        const fakeEvents: import('./extremePrankManager').ExtremePrankEvent[] = [];
+        const outcome = this.prankManager.consumeFakeLandingTrigger(fakeEvents);
+        if (outcome) {
+          this.totalTrolls += 1;
+          soundEngine.playExtremePrank('fake');
+          if (outcome === 'bounce') {
+            this.pvy = -420 * (this.gravityScale >= 0 ? 1 : -1);
+            this.onGround = false;
+            this.scaleX = 0.72;
+            this.scaleY = 1.32;
+          } else if (outcome === 'slip') {
+            this.pvx += this.facing * 245;
+          } else {
+            this.pvy = -195 * (this.gravityScale >= 0 ? 1 : -1);
+            this.onGround = false;
+          }
+          this.addShake(5);
+          this.spawnShockwave(pcx, this.py + this.ph, '#e879f9', 50);
+          this.spawnTag(pcx, this.py - 18, fakeEvents[0]?.textBn ?? 'নকল ল্যান্ডিং! 😂', '#e879f9');
+        }
+      }
+    }
+
     // Input processing (keyboard + virtual joystick)
     const keyAxis = (this.keysHeld.right ? 1 : 0) - (this.keysHeld.left ? 1 : 0);
     const touchBtnAxis = (this.touchHeld.right ? 1 : 0) - (this.touchHeld.left ? 1 : 0);
@@ -1685,13 +2156,19 @@ export class GameEngine {
     const moveAxis = this.controlsReversed ? -rawAxis : rawAxis;
     const moveDir = Math.abs(moveAxis) > 0.05 ? Math.sign(moveAxis) : 0;
 
-    const onSlippery = Boolean(this.onGround && this.standingPlatform?.physics.physicsVariant === 'slippery');
+    const onSlippery =
+      Boolean(this.onGround && this.standingPlatform?.physics.physicsVariant === 'slippery') ||
+      (this.onGround && this.extremeState.slipperyGround);
+    const onSticky = this.onGround && this.extremeState.stickyGround;
     const tiltAngle = this.onGround ? (this.standingPlatform?.physics.tiltAngle ?? 0) : 0;
     this.pvx = computePlayerHorizontalVelocity({
       pvx: this.pvx,
       moveAxis,
       onGround: this.onGround,
       slippery: onSlippery,
+      sticky: onSticky,
+      speedMult: this.extremeState.speedMult,
+      airControlMode: this.extremeState.airControlMode,
       tiltAngle,
       envWindX: this.envWindX,
       dt,
@@ -1700,14 +2177,31 @@ export class GameEngine {
     if (onSlippery && moveDir !== 0 && Math.abs(this.pvx) > 95 && Math.sign(this.pvx) !== moveDir && this.iceSfxCooldown <= 0) {
       soundEngine.playIceSlip();
       this.iceSfxCooldown = 0.25;
-      this.spawnParticles(this.px + PLAYER_W / 2, this.py + PLAYER_H, '#bae6fd', 4, 65, 'spark');
+      this.spawnParticles(this.px + this.pw / 2, this.py + this.ph, '#bae6fd', 4, 65, 'spark');
+    } else if (onSticky && moveDir !== 0 && Math.random() < 0.06 && this.particles.length < 130) {
+      this.spawnParticles(this.px + this.pw / 2, this.py + this.ph, '#f59e0b', 1, 30, 'smoke');
+    } else if (this.extremeState.speedMult > 1.2 && this.onGround && Math.abs(this.pvx) > 310 && Math.random() < 0.14 && this.particles.length < 130) {
+      this.spawnParticles(this.px + this.pw / 2, this.py + this.ph - 2, '#22d3ee', 1, 75, 'spark');
     }
 
     if (moveDir !== 0) {
       this.facing = moveDir > 0 ? 1 : -1;
       if (this.onGround) {
         this.runCycle += dt * (Math.abs(this.pvx) / MOVE_SPEED);
+        if (Math.abs(this.pvx) > MOVE_SPEED * 0.86) {
+          this.sprintReactTimer += dt;
+          if (this.sprintReactTimer > 1.45) {
+            this.sprintReactTimer = 0;
+            soundEngine.reactGameplayAction('running');
+          }
+        } else {
+          this.sprintReactTimer = Math.max(0, this.sprintReactTimer - dt * 2);
+        }
+      } else {
+        this.sprintReactTimer = 0;
       }
+    } else {
+      this.sprintReactTimer = 0;
     }
 
     // Jump buffering & coyote time
@@ -1728,7 +2222,8 @@ export class GameEngine {
     const gravJumpScale = Math.abs(this.gravityScale) < 0.8 ? 0.86 : Math.abs(this.gravityScale) > 1.25 ? 1.12 : 1.0;
 
     if (this.jumpBufferTimer > 0 && this.coyoteTimer > 0) {
-      this.pvy = -JUMP_VEL * gravJumpScale * gravSign;
+      const totalJumpScale = gravJumpScale * this.extremeState.jumpMult;
+      this.pvy = -JUMP_VEL * totalJumpScale * gravSign;
       // Moving platform momentum carry on jump-off
       if (this.carriedPlatformLast) {
         this.pvx += clamp(this.carriedPlatformLast.vx * 0.24, -65, 65);
@@ -1742,10 +2237,26 @@ export class GameEngine {
       this.scaleY = 1.24;
       this.jumpCountThisAttempt += 1;
       soundEngine.playJump();
+      if (this.jumpCountThisAttempt === 1 || this.jumpCountThisAttempt % 5 === 0) {
+        soundEngine.reactGameplayAction('jumping');
+      }
       devilBrain.recordJump(this.px, this.levelTime);
+
+      // Notify ExtremePrankManager so size morphs can fire unexpectedly mid-jump!
+      const jumpMorphEvents: import('./extremePrankManager').ExtremePrankEvent[] = [];
+      this.prankManager.notifyPlayerJump(jumpMorphEvents, {
+        headroomFactor: this.computeHeadroomScale(),
+      });
+      for (const je of jumpMorphEvents) {
+        if (je.kind === 'size_telegraph_start') {
+          soundEngine.playSizeMorph(Boolean(je.grow), true);
+          this.spawnTag(pcx, this.py - 14, je.textBn, je.color);
+        }
+      }
+
       this.spawnParticles(
-        this.px + PLAYER_W / 2,
-        this.gravityScale > 0 ? this.py + PLAYER_H : this.py,
+        this.px + this.pw / 2,
+        this.gravityScale > 0 ? this.py + this.ph : this.py,
         '#a855f7',
         6,
         85,
@@ -1790,7 +2301,7 @@ export class GameEngine {
     if (this.idleAnvil?.active) {
       this.idleAnvil.vy += 1100 * dt;
       this.idleAnvil.y += this.idleAnvil.vy * dt;
-      if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, this.idleAnvil.x, this.idleAnvil.y, 32, 26)) {
+      if (this.aabb(this.px, this.py, this.pw, this.ph, this.idleAnvil.x, this.idleAnvil.y, 32, 26)) {
         this.triggerDeath('idle_anvil', true, 'idle_anvil', 'idle_anvil');
         return;
       }
@@ -1803,10 +2314,23 @@ export class GameEngine {
     const jumpHeld = this.keysHeld.jump || this.touchHeld.jump;
     this.pvy = computeVariableGravityStep(this.pvy, this.gravityScale, jumpHeld, dt);
 
+    const isSteepFalling =
+      !this.onGround &&
+      ((this.gravityScale > 0 && this.pvy > 480) || (this.gravityScale < 0 && this.pvy < -480));
+    if (isSteepFalling) {
+      this.fallReactTimer += dt;
+      if (this.fallReactTimer > 0.36) {
+        this.fallReactTimer = 0;
+        soundEngine.reactGameplayAction('falling');
+      }
+    } else {
+      this.fallReactTimer = 0;
+    }
+
     // Horizontal movement & seam-safe active-chunk collision
     this.px += this.pvx * dt;
     if (this.px < 0) this.px = 0;
-    if (this.px + PLAYER_W > this.worldWidth) this.px = this.worldWidth - PLAYER_W;
+    if (this.px + this.pw > this.worldWidth) this.px = this.worldWidth - this.pw;
 
     for (const plat of this.platforms) {
       if (
@@ -1829,16 +2353,16 @@ export class GameEngine {
         continue;
       }
       if (plat.kind === 'invisible_block' && !plat.revealed) continue;
-      if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, plat.x, plat.y, plat.w, plat.h)) {
+      if (this.aabb(this.px, this.py, this.pw, this.ph, plat.x, plat.y, plat.w, plat.h)) {
         // Prevent catching on flat floor/ceiling seams between flush adjacent platforms
-        const overlapY = Math.min(this.py + PLAYER_H, plat.y + plat.h) - Math.max(this.py, plat.y);
-        const onTopEdge = Math.abs(this.py + PLAYER_H - plat.y) <= 5.5;
+        const overlapY = Math.min(this.py + this.ph, plat.y + plat.h) - Math.max(this.py, plat.y);
+        const onTopEdge = Math.abs(this.py + this.ph - plat.y) <= 5.5;
         const onBotEdge = Math.abs(this.py - (plat.y + plat.h)) <= 5.5;
         if (overlapY <= 5.5 || onTopEdge || onBotEdge) {
           continue;
         }
         if (this.pvx > 0) {
-          this.px = plat.x - PLAYER_W;
+          this.px = plat.x - this.pw;
           this.pvx = 0;
         } else if (this.pvx < 0) {
           this.px = plat.x + plat.w;
@@ -1875,7 +2399,7 @@ export class GameEngine {
         }
         if (plat.broken || !plat.active || plat.isPhasedOut || plat.kind === 'falling_trap') continue;
         if (plat.kind === 'invisible_block' && plat.appearOnTriggerId && !plat.revealed) continue;
-        if (!this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, plat.x, plat.y, plat.w, plat.h)) continue;
+        if (!this.aabb(this.px, this.py, this.pw, this.ph, plat.x, plat.y, plat.w, plat.h)) continue;
 
         if (plat.kind === 'fake_solid') {
           plat.broken = true;
@@ -1909,27 +2433,38 @@ export class GameEngine {
         }
 
         const platMoveSlack = Math.abs(plat.vy) * dt + 8;
-        const enteredFromTop = stepStartPy + PLAYER_H <= plat.y + platMoveSlack;
+        const enteredFromTop = stepStartPy + this.ph <= plat.y + platMoveSlack;
         const enteredFromBottom = stepStartPy >= plat.y + plat.h - platMoveSlack;
 
         if (this.pvy >= 0 && (enteredFromTop || !enteredFromBottom)) {
-          if (!enteredFromTop && this.py + PLAYER_H - plat.y > 14) {
+          if (!enteredFromTop && this.py + this.ph - plat.y > 14) {
             continue;
           }
-          this.py = plat.y - PLAYER_H;
+          this.py = plat.y - this.ph;
 
-          // Bouncy spring surface launch when landing cleanly from above!
-          if (this.gravityScale > 0 && plat.physics.physicsVariant === 'bouncy') {
-            const bFactor = plat.bounceFactor ?? 1.24;
-            this.pvy = -JUMP_VEL * bFactor;
+          // Bouncy spring surface launch (authored bouncy, elastic_floor trap, or global bounce_floor prank!)
+          const isBouncyNow =
+            this.gravityScale > 0 &&
+            (plat.kind === 'elastic_floor' ||
+              plat.physics.physicsVariant === 'bouncy' ||
+              (this.extremeState.bounceFloor && plat.kind === 'solid'));
+          if (isBouncyNow && !this.extremeState.fakeLandingArmed) {
+            const bFactor = plat.bounceFactor ?? (plat.kind === 'elastic_floor' ? 1.32 : 1.18);
+            this.pvy = -JUMP_VEL * bFactor * this.extremeState.jumpMult;
             this.onGround = false;
-            plat.physics.bounceAnimTimer = 0.26;
+            plat.physics.bounceAnimTimer = 0.28;
             this.scaleX = 0.72;
             this.scaleY = 1.32;
             soundEngine.playBouncePad();
-            this.spawnShockwave(this.px + PLAYER_W / 2, plat.y, '#facc15', 44);
-            this.spawnParticles(this.px + PLAYER_W / 2, plat.y, '#10b981', 8, 120, 'spark');
-            this.spawnTag(plat.x + plat.w / 2, plat.y - 14, 'বাউন্স!', '#facc15');
+            soundEngine.reactGameplayAction('jumping');
+            this.spawnShockwave(this.px + this.pw / 2, plat.y, '#facc15', 46);
+            this.spawnParticles(this.px + this.pw / 2, plat.y, '#10b981', 9, 125, 'spark');
+            this.spawnTag(
+              plat.x + plat.w / 2,
+              plat.y - 14,
+              plat.kind === 'elastic_floor' ? 'ইলাস্টিক স্প্রিং!' : 'বাউন্স!',
+              '#facc15'
+            );
             break;
           }
 
@@ -1941,6 +2476,9 @@ export class GameEngine {
               this.scaleX = 1.24;
               this.scaleY = 0.78;
               this.landAnimTimer = 0.13;
+              if (this.extremeState.fakeLandingArmed && plat.kind === 'solid' && this.fakeLandingTimer <= 0) {
+                this.fakeLandingTimer = 0.16;
+              }
               if (plat.physics.physicsVariant === 'bending') {
                 plat.physics.bendVel = Math.max(plat.physics.bendVel, 85);
                 soundEngine.playPlatformCreak();
@@ -1948,9 +2486,14 @@ export class GameEngine {
                 soundEngine.playLand();
               }
               devilBrain.recordLanding(this.px, plat.x + plat.w / 2, plat.w);
-              this.spawnParticles(this.px + PLAYER_W / 2, this.py + PLAYER_H, '#a1a1aa', 5, 60, 'smoke');
+              this.spawnParticles(this.px + this.pw / 2, this.py + this.ph, '#a1a1aa', 5, 60, 'smoke');
             }
-            if (plat.kind === 'moving' || plat.kind === 'rotating') {
+            if (
+              plat.kind === 'moving' ||
+              plat.kind === 'rotating' ||
+              plat.kind === 'mimic_platform' ||
+              plat.kind === 'morphing_wall'
+            ) {
               carriedPlatform = plat;
               this.carriedPlatformLast = plat;
             } else {
@@ -2002,15 +2545,48 @@ export class GameEngine {
       }
     }
 
+    if (!this.onGround && this.carriedPlatformLast) {
+      const prevPlat = this.carriedPlatformLast;
+      const movingVertically =
+        !prevPlat.broken &&
+        prevPlat.active &&
+        !prevPlat.isPhasedOut &&
+        (prevPlat.kind === 'moving' || prevPlat.kind === 'rotating');
+      const gravSignHere = this.gravityScale >= 0 ? 1 : -1;
+      const movingWithGravity = gravSignHere > 0 ? this.pvy >= 0 : this.pvy <= 0;
+      if (
+        movingVertically &&
+        movingWithGravity &&
+        this.px + this.pw > prevPlat.x + 1 &&
+        this.px < prevPlat.x + prevPlat.w - 1
+      ) {
+        const gap =
+          gravSignHere > 0
+            ? prevPlat.y - (this.py + this.ph)
+            : this.py - (prevPlat.y + prevPlat.h);
+        const snapRange = Math.abs(prevPlat.vy * dt) + 10;
+        if (gap >= -2 && gap <= snapRange) {
+          this.py = gravSignHere > 0 ? prevPlat.y - this.ph : prevPlat.y + prevPlat.h;
+          this.pvy = 0;
+          this.onGround = true;
+          this.standingPlatform = prevPlat;
+          carriedPlatform = prevPlat;
+        }
+      }
+    }
+    if (!carriedPlatform) {
+      this.carriedPlatformLast = null;
+    }
+
     // Carry player smoothly with moving/rotating platform without wall clipping or sinking
     if (carriedPlatform) {
       this.px = clamp(
         this.px + clamp(carriedPlatform.vx * dt, -14, 14),
         0,
-        this.worldWidth - PLAYER_W
+        this.worldWidth - this.pw
       );
       if (this.gravityScale > 0) {
-        this.py = carriedPlatform.y - PLAYER_H;
+        this.py = carriedPlatform.y - this.ph;
       } else {
         this.py = carriedPlatform.y + carriedPlatform.h;
       }
@@ -2018,10 +2594,10 @@ export class GameEngine {
       for (const wall of this.platforms) {
         if (wall === carriedPlatform || wall.broken || !wall.active || wall.kind === 'fake_solid') continue;
         if (wall.kind === 'invisible_block' && !wall.revealed) continue;
-        if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, wall.x, wall.y, wall.w, wall.h)) {
-          const overlapY = Math.min(this.py + PLAYER_H, wall.y + wall.h) - Math.max(this.py, wall.y);
+        if (this.aabb(this.px, this.py, this.pw, this.ph, wall.x, wall.y, wall.w, wall.h)) {
+          const overlapY = Math.min(this.py + this.ph, wall.y + wall.h) - Math.max(this.py, wall.y);
           if (overlapY > 6) {
-            if (carriedPlatform.vx > 0) this.px = wall.x - PLAYER_W;
+            if (carriedPlatform.vx > 0) this.px = wall.x - this.pw;
             else if (carriedPlatform.vx < 0) this.px = wall.x + wall.w;
           }
         }
@@ -2035,8 +2611,8 @@ export class GameEngine {
         const hit = resolvePlayerPhysicsObjectCollision(
           this.px,
           this.py,
-          PLAYER_W,
-          PLAYER_H,
+          this.pw,
+          this.ph,
           this.pvx,
           this.pvy,
           this.gravityScale,
@@ -2057,6 +2633,42 @@ export class GameEngine {
       }
     }
 
+    // Step global Extreme Trap Evolution mechanics (Shadow Trap, Teleport Trap, Fake Exit, Clone Decoys, Gravity Switch)
+    const globalTrapRes = this.trapEvolution.stepGlobalTraps(
+      dt,
+      {
+        x: this.px,
+        y: this.py,
+        w: this.pw,
+        h: this.ph,
+        vx: this.pvx,
+        vy: this.pvy,
+        facing: this.facing,
+      },
+      evoEvents
+    );
+    this.handleTrapEvolutionEvents(evoEvents);
+
+    if (globalTrapRes.shadowKill) {
+      this.triggerDeath('hidden_trap', true, 'shadow_trap', 'shadow_trap');
+      return;
+    }
+    if (globalTrapRes.teleportTo) {
+      this.px = clamp(globalTrapRes.teleportTo.x, 10, Math.max(10, this.worldWidth - this.pw - 10));
+      this.py = clamp(globalTrapRes.teleportTo.y, 10, this.worldHeight - this.ph - 10);
+      this.pvx *= 0.35;
+      this.pvy = 0;
+      this.onGround = false;
+    }
+    if (globalTrapRes.fakeExitAmbushTriggered) {
+      // Escalate local hazards slightly on fake exit reveal for a thrilling surprise challenge
+      for (const h of this.hazards) {
+        if (h.kind === 'moving_spike' || h.kind === 'boss_sweeper') {
+          h.moveSpeed = Math.min(270, (h.moveSpeed ?? 140) * 1.18);
+        }
+      }
+    }
+
     // Track pre-death speed for evolution telemetry
     this.speedSampleSum += Math.abs(this.pvx);
     this.speedSampleCount += 1;
@@ -2070,7 +2682,7 @@ export class GameEngine {
     // Update trigger zones
     for (const tz of this.triggers) {
       if (this.triggeredZoneIds.has(tz.id)) continue;
-      const inZone = this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, tz.x, tz.y, tz.w, tz.h);
+      const inZone = this.aabb(this.px, this.py, this.pw, this.ph, tz.x, tz.y, tz.w, tz.h);
       const when = tz.triggerWhen ?? 'enter';
 
       let shouldFire = false;
@@ -2103,7 +2715,7 @@ export class GameEngine {
           this.chromaticTimer = 0.22;
           soundEngine.playControlReverse();
           this.addShake(6);
-          this.spawnShockwave(this.px + PLAYER_W / 2, this.py + PLAYER_H / 2, '#a855f7', 60);
+          this.spawnShockwave(this.px + this.pw / 2, this.py + this.ph / 2, '#a855f7', 60);
           this.showTaunt(tz.message ?? 'কন্ট্রোল উল্টে গেছে!', 2.4);
         } else if (tz.effect === 'camera_zoom') {
           this.targetZoom = 1.24;
@@ -2131,9 +2743,9 @@ export class GameEngine {
         } else if (tz.effect === 'secret_found') {
           this.secretsFound += 1;
           soundEngine.playSecretFound();
-          this.spawnShockwave(this.px + PLAYER_W / 2, this.py + PLAYER_H / 2, '#facc15', 65);
-          this.spawnParticles(this.px + PLAYER_W / 2, this.py + PLAYER_H / 2, '#facc15', 16, 150, 'spark');
-          this.spawnTag(this.px + PLAYER_W / 2, this.py - 20, 'গোপন পথ!', '#facc15');
+          this.spawnShockwave(this.px + this.pw / 2, this.py + this.ph / 2, '#facc15', 65);
+          this.spawnParticles(this.px + this.pw / 2, this.py + this.ph / 2, '#facc15', 16, 150, 'spark');
+          this.spawnTag(this.px + this.pw / 2, this.py - 20, 'গোপন পথ!', '#facc15');
           this.showTaunt(tz.message ?? 'গোপন পথ খুঁজে পেয়েছিস!', 2.4);
         } else if (tz.effect === 'activate_traps' && !tz.silent && tz.message) {
           this.showTaunt(tz.message, 2.1);
@@ -2144,7 +2756,7 @@ export class GameEngine {
 
     // Update buttons
     for (const btn of this.buttons) {
-      if (!btn.pressed && this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, btn.x, btn.y, btn.w, btn.h)) {
+      if (!btn.pressed && this.aabb(this.px, this.py, this.pw, this.ph, btn.x, btn.y, btn.w, btn.h)) {
         btn.pressed = true;
         this.activateTrapGroup(btn.id);
         if (btn.action === 'open_door') {
@@ -2172,7 +2784,7 @@ export class GameEngine {
 
     // Update checkpoints
     for (const cp of this.checkpoints) {
-      if (!cp.triggered && this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, cp.x - 14, cp.y - 44, 28, 44)) {
+      if (!cp.triggered && this.aabb(this.px, this.py, this.pw, this.ph, cp.x - 14, cp.y - 44, 28, 44)) {
         cp.triggered = true;
         if (cp.activatesTriggerId) {
           this.activateTrapGroup(cp.activatesTriggerId);
@@ -2203,8 +2815,8 @@ export class GameEngine {
         } else {
           devilBrain.recordCheckpoint(true);
           this.activeSpawn = {
-            x: clamp(cp.x - PLAYER_W / 2, 16, this.worldWidth - PLAYER_W - 16),
-            y: cp.y - PLAYER_H - 2,
+            x: clamp(cp.x - BASE_PLAYER_W / 2, 16, this.worldWidth - BASE_PLAYER_W - 16),
+            y: cp.y - BASE_PLAYER_H - 2,
           };
           this.lastSafeGroundedPos = { ...this.activeSpawn };
           this.checkpointActive = true;
@@ -2220,7 +2832,7 @@ export class GameEngine {
     // Update hazards in active chunks & check collisions (DEVIL BRAIN X.3)
     const pred = devilBrain.getPrediction();
     const playerJumpRising = !this.onGround && this.pvy < -70;
-    const playerCxNow = this.px + PLAYER_W / 2;
+    const playerCxNow = this.px + this.pw / 2;
 
     for (const h of this.hazards) {
       if (!this.visibilityManager.isEntityInActiveWindow(h.chunkMin, h.chunkMax, visWindow)) continue;
@@ -2254,7 +2866,7 @@ export class GameEngine {
         aiNode?.state === 'coordinating' && dist <= 165;
 
       if (h.kind === 'pop_spike' && !h.popped) {
-        const hitX = h.triggerX !== undefined && this.px + PLAYER_W > h.triggerX;
+        const hitX = h.triggerX !== undefined && this.px + this.pw > h.triggerX;
         const effectiveRadius = Math.max(
           h.enableTracking ? 86 : 56,
           (h.triggerRadius ?? 94) + radiusBias
@@ -2350,10 +2962,10 @@ export class GameEngine {
           dt,
           playerCxNow,
           this.pvx,
-          this.py + PLAYER_H,
-          this.platforms,
-          this.currentLevel.id
-        );
+          this.py + this.ph,
+            this.platforms,
+            this.currentLevel.id
+          );
         h.x = hunterRes.x;
         h.y = hunterRes.y;
         h.vx = hunterRes.vx;
@@ -2410,7 +3022,7 @@ export class GameEngine {
       }
 
       if (h.stealth && !h.activated) {
-        const hitX = h.triggerX !== undefined && this.px + PLAYER_W > h.triggerX;
+        const hitX = h.triggerX !== undefined && this.px + this.pw > h.triggerX;
         const effectiveRadius = h.triggerRadius !== undefined ? Math.max(48, h.triggerRadius + radiusBias) : 0;
         const hitDist = h.triggerRadius !== undefined && (dist <= effectiveRadius || jumpLandingMatch || coordinatedWake);
         const wantsStealth = (!h.activateOnTriggerId && withinY && (hitX || hitDist)) || (coordinatedWake && withinY);
@@ -2453,7 +3065,9 @@ export class GameEngine {
       }
 
       if (h.kind === 'moving_spike' || h.kind === 'boss_sweeper') {
-        const spd = (h.moveSpeed ?? 150) * aiSpeedMult;
+        const playerNearLane = dist < 145 && Math.abs(pcy - (h.y + h.h / 2)) < 90;
+        const reactiveBoost = playerNearLane ? 1.32 : 1.0;
+        const spd = (h.moveSpeed ?? 150) * aiSpeedMult * reactiveBoost;
         const range = h.moveRangeX ?? 120;
         h.x += h.moveDir * spd * dt;
         if (h.x > h.origX + range) {
@@ -2467,29 +3081,43 @@ export class GameEngine {
 
       if (h.kind === 'falling_spike') {
         const fallJumpTrig =
-          jumpLandingMatch && pred.predictedLandingX !== undefined && Math.abs(pred.predictedLandingX - trapCx) <= 58;
+          jumpLandingMatch && pred.predictedLandingX !== undefined && Math.abs(pred.predictedLandingX - trapCx) <= 64;
         if (
           !h.falling &&
+          !(h.dropWobbleTimer && h.dropWobbleTimer > 0) &&
           !h.activateOnTriggerId &&
           withinY &&
-          ((h.triggerX !== undefined && this.px + PLAYER_W > h.triggerX) || fallJumpTrig)
+          ((h.triggerX !== undefined && this.px + this.pw > h.triggerX) || fallJumpTrig)
         ) {
           devilBrain.notifyTrapTriggered(h.id, this.elapsedTime);
           devilBrain.recordHazardCue(this.levelTime);
-          h.falling = true;
+          h.dropWobbleTimer = 0.12;
           h.activated = true;
           h.revealFlash = 0.35;
           soundEngine.playTrapActivate();
           this.spawnParticles(trapCx, h.y + h.h / 2, '#ff2e4c', 8, 110, 'spark');
         }
+        if (h.dropWobbleTimer && h.dropWobbleTimer > 0) {
+          h.dropWobbleTimer -= dt;
+          h.x = h.origX + Math.sin(this.elapsedTime * 55) * 2.5;
+          if (h.dropWobbleTimer <= 0) {
+            h.dropWobbleTimer = 0;
+            h.x = h.origX;
+            h.falling = true;
+          }
+        }
         if (h.falling) {
           h.fallVy += 1050 * dt;
           h.y += h.fallVy * dt;
+          if (h.y > this.worldHeight + 120) {
+            h.falling = false;
+            h.fallVy = 0;
+          }
         }
       }
 
       if (h.kind === 'fake_spike') {
-        if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, h.x, h.y, h.w, h.h) && !this.triggeredZoneIds.has(h.id)) {
+        if (this.aabb(this.px, this.py, this.pw, this.ph, h.x, h.y, h.w, h.h) && !this.triggeredZoneIds.has(h.id)) {
           this.triggeredZoneIds.add(h.id);
           this.spawnTag(trapCx, h.y - 14, 'নকল কাঁটা! নিরাপদ!', '#22ff88');
         }
@@ -2514,8 +3142,8 @@ export class GameEngine {
         this.aabb(
           this.px + 2,
           this.py + 2,
-          PLAYER_W - 4,
-          PLAYER_H - 4,
+          Math.max(4, this.pw - 4),
+          Math.max(4, this.ph - 4),
           h.x + padX,
           h.y + padY,
           Math.max(4, h.w - padX * 2),
@@ -2536,8 +3164,8 @@ export class GameEngine {
     // Update doors
     for (const door of this.doors) {
       const dist = Math.hypot(
-        this.px + PLAYER_W / 2 - (door.x + door.w / 2),
-        this.py + PLAYER_H / 2 - (door.y + door.h / 2)
+        this.px + this.pw / 2 - (door.x + door.w / 2),
+        this.py + this.ph / 2 - (door.y + door.h / 2)
       );
 
       if (door.triggersOnApproachId && dist < 118 && !this.triggeredZoneIds.has(`door_${door.id}`)) {
@@ -2568,7 +3196,7 @@ export class GameEngine {
         }
       }
 
-      if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, door.x + 4, door.y + 4, door.w - 8, door.h - 4)) {
+      if (this.aabb(this.px, this.py, this.pw, this.ph, door.x + 4, door.y + 4, door.w - 8, door.h - 4)) {
         if (!door.isOpen) {
           this.spawnTag(door.x + door.w / 2, door.y - 16, 'তালাবদ্ধ! সুইচ খোঁজ!', '#f59e0b');
           continue;
@@ -2590,8 +3218,8 @@ export class GameEngine {
         if (this.victoryPoseActive || this.frozenForDeath) return;
 
         const clearTimeSec = Math.max(0.1, Number(this.levelTime.toFixed(2)));
-        const cx = this.px + PLAYER_W / 2;
-        const cy = this.py + PLAYER_H / 2;
+        const cx = this.px + this.pw / 2;
+        const cy = this.py + this.ph / 2;
         const encounteredTraps = this.collectEncounteredTrapTypes();
 
         if (this.currentLevel.id === 20 && this.isPhase2) {
@@ -2703,9 +3331,19 @@ export class GameEngine {
       if (p.kind === 'teleport') found.add('টেলিপোর্ট প্ল্যাটফর্ম');
       if (p.kind === 'fake_solid') found.add('ভুয়া প্ল্যাটফর্ম');
       if (p.physics.physicsVariant === 'slippery') found.add('পিছলানো বরফের পাটাতন');
-      if (p.physics.physicsVariant === 'bouncy') found.add('বাউন্সি স্প্রিং প্যাড');
+      if (p.physics.physicsVariant === 'bouncy' || p.kind === 'elastic_floor') found.add('বাউন্সি স্প্রিং ও ইলাস্টিক ফ্লোর');
       if (p.physics.physicsVariant === 'tilting') found.add('হেলে পড়া তক্তা');
+      if (p.kind === 'phantom_floor') found.add('ভ্যানিশ ফ্যান্টম ফ্লোর');
+      if (p.kind === 'mimic_platform') found.add('মিমিক প্ল্যাটফর্ম');
+      if (p.kind === 'vanishing_bridge') found.add('অদৃশ্য সেতু ফাঁদ');
+      if (p.kind === 'morphing_wall') found.add('মর্ফিং ওয়াল');
+      if (p.kind === 'delayed_collapse') found.add('ডিলেইড কলাপ্স পাটাতন');
     }
+    const evoSnap = this.trapEvolution.getSnapshot();
+    if (evoSnap.shadowTrap.enabled) found.add('শিকারি ছায়া ফাঁদ');
+    if (evoSnap.fakeExitNodes.length > 0) found.add('ভুয়া এক্সিট চ্যালেঞ্জ');
+    if (evoSnap.teleportNodes.length > 0) found.add('টেলিপোর্ট ফাঁদ');
+    if (evoSnap.cloneDecoys.length > 0) found.add('হলোগ্রাম ক্লোন ভ্রম');
     if (this.physicsObjects.length > 0) {
       found.add('গড়িয়ে পড়া পাথর ও বাউন্স বল');
     }
@@ -2733,10 +3371,10 @@ export class GameEngine {
         plat.revealed = true;
         plat.active = true;
         plat.revealFlash = 0.42;
-        if (this.aabb(this.px, this.py, PLAYER_W, PLAYER_H, plat.x, plat.y, plat.w, plat.h)) {
-          const playerMid = this.px + PLAYER_W / 2;
+        if (this.aabb(this.px, this.py, this.pw, this.ph, plat.x, plat.y, plat.w, plat.h)) {
+          const playerMid = this.px + this.pw / 2;
           const platMid = plat.x + plat.w / 2;
-          this.px = playerMid < platMid ? plat.x - PLAYER_W : plat.x + plat.w;
+          this.px = playerMid < platMid ? plat.x - this.pw : plat.x + plat.w;
         }
         this.totalTrolls += 1;
         this.surpriseTimer = 0.55;
@@ -2772,7 +3410,7 @@ export class GameEngine {
         h.attacked = false;
         h.attackTimer = 0;
         h.attackCooldown = 0;
-        h.facingDir = this.px + PLAYER_W / 2 >= h.x + h.w / 2 ? 1 : -1;
+        h.facingDir = this.px + this.pw / 2 >= h.x + h.w / 2 ? 1 : -1;
         h.revealFlash = 0.38;
         devilBrain.notifyTrapTriggered(h.id, this.elapsedTime);
         this.totalTrolls += 1;
@@ -2820,7 +3458,7 @@ export class GameEngine {
     if (reacted || this.triggeredZoneIds.has('tz_jump')) {
       soundEngine.playTrapActivate();
       this.addShake(4);
-      this.spawnTag(this.px + PLAYER_W / 2, this.py - 16, 'একই জায়গায় লাফাস না!', '#f59e0b');
+      this.spawnTag(this.px + this.pw / 2, this.py - 16, 'একই জায়গায় লাফাস না!', '#f59e0b');
       this.showTaunt('গেম তোর লাফের ছন্দ ধরে ফেলেছে!', 2.0);
     }
   }
@@ -2966,8 +3604,8 @@ export class GameEngine {
       player: {
         x: this.px,
         y: this.py,
-        w: PLAYER_W,
-        h: PLAYER_H,
+        w: this.pw,
+        h: this.ph,
         vx: this.pvx,
         vy: this.pvy,
         onGround: this.onGround,
@@ -2985,6 +3623,9 @@ export class GameEngine {
         animState: this.computeAnimState(),
         victoryStyle: this.victoryPoseActive ? this.victoryStyle : undefined,
         victoryTime: this.victoryPoseActive ? this.victoryElapsed : undefined,
+        worldScale: this.charScale,
+        morphTelegraph: this.extremeState.morphTelegraphActive,
+        morphPulsePhase: this.extremeState.morphPulsePhase,
       },
       platforms: this.platforms,
       hazards: this.hazards,
@@ -2995,6 +3636,7 @@ export class GameEngine {
       idleAnvil: this.idleAnvil,
       physicsObjects: this.physicsObjects,
       illusions: this.illusionEngine.getSnapshot(),
+      trapEvolution: this.trapEvolution.getSnapshot(),
       particles: this.particles,
       shockwaves: this.shockwaves,
       floatingTags: this.floatingTags,

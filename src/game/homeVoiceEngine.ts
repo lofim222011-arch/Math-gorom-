@@ -9,12 +9,16 @@ import {
   type ResolvedVoiceLang,
 } from './homeVoiceDialogues';
 import type { VoiceLanguageMode } from './types';
-import { bengaliVoiceManager, type VoicePlaybackState } from './voice/BengaliVoiceManager';
+import {
+  bengaliVoiceManager,
+  type OfflineVoiceEngineUsed,
+  type VoicePlaybackState,
+} from './voice/BengaliVoiceManager';
 
 export interface HomeSpeechFrameState {
   isSpeaking: boolean;
   isGenerating: boolean;
-  mouthOpen: number; // 0..1 driven by live Gemini TTS AnalyserNode waveform
+  mouthOpen: number;
   emotion: EyeMood | null;
   text: string | null;
   lang: ResolvedVoiceLang;
@@ -24,18 +28,22 @@ export interface SpeakResult {
   line: HomeVoiceLine;
   text: string;
   lang: ResolvedVoiceLang;
-  engineUsed: 'gemini_tts' | 'native_tts';
+  engineUsed: OfflineVoiceEngineUsed;
 }
 
 export interface VoiceCapabilityStatus {
+  voiceId: string;
+  speechModel: string;
   isAndroidDevice: boolean;
-  bundledBnReady: boolean;
-  bundledEnReady: boolean;
-  deviceTtsBnInstalled: boolean;
-  deviceTtsEnInstalled: boolean;
-  deviceBnVoiceName: string | null;
+  bundledSweetReady: boolean;
+  cachedClipsCount: number;
+  decodedCacheCount: number;
+  memoryFootprintKb: number;
+  originalSweetVoiceVerified: boolean;
+  isApproximateFallback: boolean;
   bnPlaybackVerified: boolean;
   enPlaybackVerified: boolean;
+  voiceNotice: string | null;
   lastError: string | null;
 }
 
@@ -43,16 +51,19 @@ type SpeechListener = (result: SpeakResult) => void;
 type StatusListener = (status: VoiceCapabilityStatus) => void;
 
 function toCapabilityStatus(vm: VoicePlaybackState): VoiceCapabilityStatus {
-  const onlineOrReady = typeof navigator === 'undefined' || navigator.onLine !== false;
   return {
+    voiceId: 'Puck',
+    speechModel: 'sweet-voice-bn-offline',
     isAndroidDevice: vm.isAndroidDevice,
-    bundledBnReady: onlineOrReady || vm.deviceTtsBnInstalled,
-    bundledEnReady: onlineOrReady || vm.deviceTtsEnInstalled,
-    deviceTtsBnInstalled: vm.deviceTtsBnInstalled,
-    deviceTtsEnInstalled: vm.deviceTtsEnInstalled,
-    deviceBnVoiceName: vm.deviceBnVoiceName,
+    bundledSweetReady: vm.bundledAssetsReady,
+    cachedClipsCount: vm.cachedClipsCount,
+    decodedCacheCount: vm.decodedCacheCount,
+    memoryFootprintKb: vm.memoryFootprintKb,
+    originalSweetVoiceVerified: vm.originalSweetVoiceVerified,
+    isApproximateFallback: vm.isApproximateFallback,
     bnPlaybackVerified: vm.bnPlaybackVerified,
     enPlaybackVerified: vm.enPlaybackVerified,
+    voiceNotice: vm.voiceNotice,
     lastError: vm.errorMessage,
   };
 }
@@ -67,6 +78,7 @@ class HomeVoiceEngine {
     line: HomeVoiceLine;
     text: string;
     lang: ResolvedVoiceLang;
+    assetId?: string | null;
   } | null = null;
   private lastButtonReactAt = 0;
   private testLineCursor = 0;
@@ -76,7 +88,12 @@ class HomeVoiceEngine {
 
   constructor() {
     bengaliVoiceManager.subscribe((vmState) => {
-      if (vmState.owner === 'home' && vmState.status === 'blocked_gesture' && !this.pendingGreeting && this.activeText) {
+      if (
+        vmState.owner === 'home' &&
+        vmState.status === 'blocked_gesture' &&
+        !this.pendingGreeting &&
+        this.activeText
+      ) {
         this.pendingGreeting = {
           line: {
             id: 'ai_greeting',
@@ -101,8 +118,8 @@ class HomeVoiceEngine {
     });
   }
 
-  refreshDeviceVoices(): VoiceCapabilityStatus {
-    return toCapabilityStatus(bengaliVoiceManager.refreshDeviceVoices());
+  refreshStatusSnapshot(): VoiceCapabilityStatus {
+    return toCapabilityStatus(bengaliVoiceManager.refreshStatusSnapshot());
   }
 
   getStatus(): VoiceCapabilityStatus {
@@ -174,7 +191,8 @@ class HomeVoiceEngine {
   activate(): void {
     this.homeActive = true;
     this.pendingGreeting = null;
-    bengaliVoiceManager.refreshDeviceVoices();
+    bengaliVoiceManager.refreshStatusSnapshot();
+    void bengaliVoiceManager.prewarmCoreAssets(this.resolveEffectiveLanguage());
   }
 
   deactivate(): void {
@@ -210,7 +228,7 @@ class HomeVoiceEngine {
     const lang = cfg.resolved;
     const line = selectHomeVoiceDialogue('greeting');
     const text = getDialogueText(line, lang);
-    return this.playLine(line, text, lang, false, true);
+    return this.playLine(line, text, lang, false, true, undefined, 'home', line.id);
   }
 
   onFirstGestureUnlock(): SpeakResult | null {
@@ -218,7 +236,16 @@ class HomeVoiceEngine {
     if (this.pendingGreeting && !bengaliVoiceManager.isBusy()) {
       const pending = this.pendingGreeting;
       this.pendingGreeting = null;
-      return this.playLine(pending.line, pending.text, pending.lang, false, false);
+      return this.playLine(
+        pending.line,
+        pending.text,
+        pending.lang,
+        false,
+        false,
+        undefined,
+        'home',
+        pending.assetId ?? pending.line.id
+      );
     }
     return null;
   }
@@ -254,8 +281,7 @@ class HomeVoiceEngine {
         category !== 'mascot_surprise' &&
         category !== 'logo_tap' &&
         category !== 'audio_toggle' &&
-        category !== 'language_test' &&
-        category !== 'mic_listening'
+        category !== 'language_test'
       ) {
         return null;
       }
@@ -271,7 +297,9 @@ class HomeVoiceEngine {
       lang,
       opts?.allowOutsideHome ?? false,
       false,
-      opts?.onComplete
+      opts?.onComplete,
+      'home',
+      line.id
     );
   }
 
@@ -285,7 +313,7 @@ class HomeVoiceEngine {
     }
     const line = selectHomeVoiceDialogue('language_test', [pickedId]);
     const text = getDialogueText(line, lang);
-    return this.playLine(line, text, lang, true, false, undefined, 'settings');
+    return this.playLine(line, text, lang, true, false, undefined, 'settings', line.id);
   }
 
   speakDialogueById(id: string, overrideLanguage?: VoiceLanguageMode): SpeakResult | null {
@@ -295,7 +323,7 @@ class HomeVoiceEngine {
     const lang = this.resolveEffectiveLanguage(overrideLanguage);
     const line = getDialogueById(id) ?? selectHomeVoiceDialogue('chat_reply');
     const text = getDialogueText(line, lang);
-    return this.playLine(line, text, lang, false, false);
+    return this.playLine(line, text, lang, false, false, undefined, 'home', line.id);
   }
 
   speakConversationalReply(opts: {
@@ -315,7 +343,16 @@ class HomeVoiceEngine {
       emotion: opts.emotion ?? baseLine.emotion,
       poseHint: opts.poseHint ?? baseLine.poseHint,
     };
-    return this.playLine(line, opts.displayText, opts.lang, false, false, opts.onComplete);
+    return this.playLine(
+      line,
+      opts.displayText,
+      opts.lang,
+      false,
+      false,
+      opts.onComplete,
+      'home',
+      opts.mappedLineId
+    );
   }
 
   speakGeneratedLine(opts: {
@@ -323,6 +360,8 @@ class HomeVoiceEngine {
     emotion: EyeMood;
     poseHint: HomeBehaviourId;
     lang: ResolvedVoiceLang;
+    assetId?: string | null;
+    fallbackAssetId?: string | null;
     category?: HomeDialogueCategory;
     isAutoGreeting?: boolean;
     onComplete?: (verified: boolean) => void;
@@ -332,7 +371,7 @@ class HomeVoiceEngine {
     if (!cfg.enabled || cfg.volume <= 0.01) return null;
 
     const syntheticLine: HomeVoiceLine = {
-      id: `ai_${Date.now()}`,
+      id: opts.assetId || `offline_${Date.now()}`,
       category: opts.category ?? 'chat_reply',
       bn: opts.text,
       en: opts.text,
@@ -345,7 +384,10 @@ class HomeVoiceEngine {
       opts.lang,
       false,
       opts.isAutoGreeting ?? false,
-      opts.onComplete
+      opts.onComplete,
+      'home',
+      opts.assetId ?? undefined,
+      opts.fallbackAssetId ?? undefined
     );
   }
 
@@ -356,7 +398,9 @@ class HomeVoiceEngine {
     bypassHomeCheck = false,
     isAutoGreeting = false,
     onComplete?: (verified: boolean) => void,
-    owner: 'home' | 'settings' = 'home'
+    owner: 'home' | 'settings' = 'home',
+    assetId?: string | null,
+    fallbackAssetId?: string | null
   ): SpeakResult | null {
     if (!bypassHomeCheck && !this.homeActive) return null;
     const cfg = this.getConfig();
@@ -371,6 +415,8 @@ class HomeVoiceEngine {
     void bengaliVoiceManager.speak({
       owner,
       text,
+      assetId: assetId ?? null,
+      fallbackAssetId: fallbackAssetId ?? assetId ?? 'core_ki_khobor',
       emotion: line.emotion,
       language: lang,
       volume: cfg.volume,
@@ -383,16 +429,12 @@ class HomeVoiceEngine {
       line,
       text,
       lang,
-      engineUsed: 'gemini_tts',
+      engineUsed: 'bundled_prerecorded_sweet',
     };
     this.emitSpeech(result);
     return result;
   }
 
-  /**
-   * Drives Home Screen Character mouth lip-sync directly from BengaliVoiceManager's
-   * live Gemini TTS AnalyserNode waveform amplitude.
-   */
   tickSpeech(dt: number): HomeSpeechFrameState {
     const vmState = bengaliVoiceManager.getState();
     const isHomeOwned = vmState.owner === 'home' || vmState.owner === 'settings';

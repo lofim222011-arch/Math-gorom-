@@ -1,3 +1,4 @@
+import { offlineMemoryStore } from '../offlineAI/OfflineMemoryStore';
 import type { VictoryCharacterReaction } from '../types';
 
 export type VictoryHumorStyle =
@@ -18,9 +19,6 @@ export interface VictoryMemoryEntry {
   timestamp: number;
 }
 
-const MEMORY_STORAGE_KEY = 'matha_gorom_victory_ai_memory_v1';
-const MAX_ENTRIES = 24;
-
 const HUMOR_STYLES: VictoryHumorStyle[] = [
   'sarcastic',
   'playful_tease',
@@ -32,70 +30,31 @@ const HUMOR_STYLES: VictoryHumorStyle[] = [
 
 /**
  * ConversationMemory:
- * Persists recent AI-generated victory messages across levels/sessions and evolves
- * humor styles and length variation over time.
+ * Persists recent Victory Troll messages via the sealed on-device OfflineMemoryStore
+ * across levels and restarts, and evolves humor styles and length variation over time.
  */
 export class ConversationMemory {
-  private entries: VictoryMemoryEntry[] = [];
   private lastStyleIndex = 0;
 
-  constructor() {
-    this.entries = this.load();
-  }
-
-  private load(): VictoryMemoryEntry[] {
-    try {
-      if (typeof localStorage === 'undefined') return [];
-      const raw = localStorage.getItem(MEMORY_STORAGE_KEY);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [];
-      return parsed
-        .filter((e) => e && typeof e.message === 'string' && e.message.trim().length > 0)
-        .slice(-MAX_ENTRIES);
-    } catch {
-      return [];
-    }
-  }
-
-  private save(): void {
-    try {
-      if (typeof localStorage === 'undefined') return;
-      localStorage.setItem(MEMORY_STORAGE_KEY, JSON.stringify(this.entries));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }
-
   record(entry: Omit<VictoryMemoryEntry, 'timestamp'>): void {
-    const cleaned = entry.message.trim();
-    if (!cleaned) return;
-    this.entries.push({
-      ...entry,
-      message: cleaned,
-      timestamp: Date.now(),
-    });
-    if (this.entries.length > MAX_ENTRIES) {
-      this.entries = this.entries.slice(-MAX_ENTRIES);
-    }
-    this.save();
+    offlineMemoryStore.recordVictoryTroll(entry);
   }
 
   getRecentMessages(limit = 10): string[] {
-    return this.entries.slice(-limit).map((e) => e.message);
+    return offlineMemoryStore.getRecentVictoryMessages(limit);
   }
 
   getRecentEntries(limit = 10): VictoryMemoryEntry[] {
-    return this.entries.slice(-limit);
+    return offlineMemoryStore.getRecentVictoryEntries(limit);
   }
 
   pickNextHumorStyle(pace: string): {
     humorStyle: VictoryHumorStyle;
     lengthStyle: VictoryMessageLength;
   } {
-    const recentStyles = new Set(this.entries.slice(-3).map((e) => e.humorStyle));
+    const entries = this.getRecentEntries(12);
+    const recentStyles = new Set(entries.slice(-3).map((e) => e.humorStyle));
 
-    // Context-aware bias while cycling styles so humor keeps evolving
     let pool = HUMOR_STYLES.filter((s) => !recentStyles.has(s));
     if (pool.length === 0) pool = HUMOR_STYLES;
 
@@ -106,7 +65,7 @@ export class ConversationMemory {
     }
     const humorStyle = pool[this.lastStyleIndex] ?? 'playful_tease';
 
-    const count = this.entries.length;
+    const count = entries.length;
     const lengthCycle: VictoryMessageLength[] = ['short', 'medium', 'expressive', 'short', 'medium'];
     const lengthStyle = lengthCycle[count % lengthCycle.length];
 
@@ -114,7 +73,6 @@ export class ConversationMemory {
   }
 
   clear(): void {
-    this.entries = [];
-    this.save();
+    offlineMemoryStore.resetCharacterMemoryOnly();
   }
 }

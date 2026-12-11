@@ -215,22 +215,36 @@ class SoundEngine {
 
   playFootstepThud(intensity = 1): void {
     const vol = Math.max(0.03, Math.min(0.16, 0.075 * intensity));
-    this.playTone(104, 44, 0.075, 'triangle', vol, 0);
-    this.playTone(230, 115, 0.032, 'sine', vol * 0.45, 0.008);
+    this.playTone(96, 40, 0.085, 'triangle', vol, 0);
+    this.playTone(215, 108, 0.036, 'sine', vol * 0.48, 0.008);
   }
 
   playSlideSkid(): void {
-    this.playTone(340, 86, 0.28, 'sawtooth', 0.095, 0);
-    this.playTone(118, 42, 0.24, 'triangle', 0.14, 0.04);
-    this.playTone(620, 260, 0.14, 'sine', 0.045, 0.02);
+    // Deep armored boot slide friction + punchy low-end stop weight
+    this.playTone(320, 72, 0.32, 'sawtooth', 0.09, 0);
+    this.playTone(98, 36, 0.28, 'triangle', 0.15, 0.035);
+    this.playTone(580, 210, 0.16, 'sine', 0.042, 0.015);
+  }
+
+  playLogoSweepWhoosh(): void {
+    // Sleek crimson energy ribbon sweep across screen
+    this.playTone(120, 480, 0.34, 'sine', 0.075, 0);
+    this.playTone(240, 880, 0.26, 'triangle', 0.045, 0.04);
   }
 
   playLogoRevealImpact(): void {
-    this.playTone(74, 38, 0.55, 'triangle', 0.18, 0);
-    this.playTone(146.83, 73.42, 0.42, 'sawtooth', 0.075, 0);
-    this.playTone(440, 440, 0.48, 'sine', 0.07, 0.02);
-    this.playTone(659.25, 880, 0.44, 'sine', 0.055, 0.06);
-    this.playTone(1174.66, 1318.51, 0.52, 'sine', 0.038, 0.12);
+    // Deep AAA cinematic bass impact + brushed metallic titanium chime
+    this.playTone(62, 30, 0.72, 'triangle', 0.21, 0);
+    this.playTone(110, 52, 0.54, 'sawtooth', 0.072, 0);
+    this.playTone(293.66, 293.66, 0.56, 'sine', 0.068, 0.015);
+    this.playTone(587.33, 880, 0.48, 'triangle', 0.055, 0.05);
+    this.playTone(1174.66, 1318.51, 0.58, 'sine', 0.035, 0.1);
+  }
+
+  playLogoFinishChime(): void {
+    // Short luxury brand finishing tone
+    this.playTone(587.33, 587.33, 0.28, 'sine', 0.052, 0);
+    this.playTone(880, 1174.66, 0.34, 'sine', 0.04, 0.06);
   }
 
   playJump(): void {
@@ -343,6 +357,78 @@ class SoundEngine {
     } else {
       this.playTone(420, 320, 0.12, 'sine', 0.07, 0);
     }
+  }
+
+  playSizeMorph(grow: boolean, isFake: boolean): void {
+    if (isFake) {
+      this.playTone(420, 620, 0.09, 'triangle', 0.08, 0);
+      this.playTone(580, 360, 0.1, 'sine', 0.07, 0.08);
+      return;
+    }
+    if (grow) {
+      this.playTone(130, 360, 0.22, 'triangle', 0.12, 0);
+      this.playTone(220, 520, 0.18, 'sine', 0.08, 0.05);
+    } else {
+      this.playTone(760, 290, 0.18, 'sine', 0.1, 0);
+      this.playTone(540, 220, 0.12, 'triangle', 0.07, 0.04);
+    }
+  }
+
+  playSlowMo(enter: boolean): void {
+    if (enter) {
+      this.playTone(520, 140, 0.28, 'sine', 0.1, 0);
+      this.playTone(260, 95, 0.26, 'triangle', 0.07, 0.05);
+    } else {
+      this.playTone(190, 540, 0.16, 'sine', 0.08, 0);
+    }
+  }
+
+  playExtremePrank(style: 'chaos' | 'sticky' | 'turbo' | 'fake'): void {
+    if (style === 'sticky') {
+      this.playTone(210, 115, 0.16, 'triangle', 0.1, 0);
+    } else if (style === 'turbo') {
+      this.playTone(340, 880, 0.15, 'sawtooth', 0.08, 0);
+    } else if (style === 'fake') {
+      this.playTone(540, 320, 0.12, 'triangle', 0.09, 0);
+      this.playTone(320, 620, 0.12, 'sine', 0.08, 0.08);
+    } else {
+      this.playTone(380, 660, 0.12, 'triangle', 0.09, 0);
+      this.playTone(620, 440, 0.12, 'sine', 0.07, 0.06);
+    }
+  }
+
+  playPhantomVanish(reappear = false): void {
+    if (reappear) {
+      this.playTone(260, 580, 0.14, 'sine', 0.07, 0);
+    } else {
+      this.playTone(640, 180, 0.16, 'sine', 0.09, 0);
+      this.playTone(320, 120, 0.12, 'triangle', 0.06, 0.03);
+    }
+  }
+
+  playMimicSnap(): void {
+    this.playTone(240, 95, 0.14, 'sawtooth', 0.12, 0);
+    this.playTone(690, 320, 0.1, 'square', 0.08, 0.02);
+  }
+
+  playShadowStrike(): void {
+    this.playTone(110, 48, 0.28, 'sawtooth', 0.14, 0);
+    this.playTone(380, 140, 0.2, 'triangle', 0.09, 0.04);
+  }
+
+  playMorphWallShift(): void {
+    this.playTone(145, 78, 0.18, 'triangle', 0.11, 0);
+    this.playTone(290, 420, 0.11, 'sine', 0.05, 0.03);
+  }
+
+  playFakeExitAmbush(): void {
+    this.playTone(523.25, 220, 0.22, 'sawtooth', 0.13, 0);
+    this.playTone(185, 82, 0.28, 'square', 0.11, 0.08);
+  }
+
+  playCloneShatter(): void {
+    this.playTone(980, 420, 0.12, 'sine', 0.08, 0);
+    this.playTone(1320, 760, 0.09, 'triangle', 0.05, 0.03);
   }
 
   playFakeDoor(): void {
@@ -737,78 +823,45 @@ class SoundEngine {
     }, Math.round(fadeOutSec * 1000) + 30);
   }
 
+  private gameplaySpeakHandler: ((text: string) => void) | null = null;
+  private gameplayStopHandler: (() => void) | null = null;
+  private gameplayActionHandler: ((action: 'running' | 'jumping' | 'falling') => void) | null = null;
+
+  registerGameplayVoiceHandler(
+    speakFn: (text: string) => void,
+    stopFn: () => void,
+    actionFn?: (action: 'running' | 'jumping' | 'falling') => void
+  ): void {
+    this.gameplaySpeakHandler = speakFn;
+    this.gameplayStopHandler = stopFn;
+    this.gameplayActionHandler = actionFn ?? null;
+  }
+
   speakTroll(text: string): void {
-    if (!this.voiceEnabled || !this.sfxEnabled) return;
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    try {
-      const voices = window.speechSynthesis.getVoices();
-      // Never use a non-Bengali voice to read Bengali script
-      const bnVoice =
-        voices.find((v) => v.lang.toLowerCase().startsWith('bn-bd')) ||
-        voices.find((v) => v.lang.toLowerCase().startsWith('bn'));
-      if (!bnVoice) return;
-      window.speechSynthesis.cancel();
-      const cleaned = text.replace(/[\u{1F300}-\u{1FAFF}]/gu, '');
-      const utterance = new SpeechSynthesisUtterance(cleaned);
-      utterance.voice = bnVoice;
-      utterance.lang = bnVoice.lang;
-      utterance.rate = 1.04;
-      utterance.pitch = 1.06;
-      utterance.volume = 0.72;
-      window.speechSynthesis.speak(utterance);
-    } catch {
-      // Ignore speech synthesis errors on unsupported browsers
-    }
+    if (!this.voiceEnabled) return;
+    this.gameplaySpeakHandler?.(text);
+  }
+
+  reactGameplayAction(action: 'running' | 'jumping' | 'falling'): void {
+    if (!this.voiceEnabled) return;
+    this.gameplayActionHandler?.(action);
   }
 
   speakVictoryTroll(
-    text: string,
+    _text: string,
     opts?: { enabled?: boolean; volume?: number; language?: VoiceLanguageMode }
   ): boolean {
     const enabled = opts?.enabled ?? this.voiceEnabled;
     const volume = Math.max(0, Math.min(1, opts?.volume ?? 0.85));
-    const language = opts?.language ?? 'bn';
     if (!enabled || volume <= 0.01) return false;
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return false;
-
-    try {
-      const voices = window.speechSynthesis.getVoices();
-      const bnVoice =
-        voices.find((v) => v.lang.toLowerCase().startsWith('bn-bd') && !v.name.toLowerCase().includes('female')) ||
-        voices.find((v) => v.lang.toLowerCase().startsWith('bn-bd')) ||
-        voices.find((v) => v.lang.toLowerCase().startsWith('bn'));
-
-      if (language !== 'en' && bnVoice) {
-        window.speechSynthesis.cancel();
-        this.setVoiceDucking(true);
-        const cleaned = text.replace(/[\u{1F300}-\u{1FAFF}]/gu, '');
-        const utt = new SpeechSynthesisUtterance(cleaned);
-        utt.voice = bnVoice;
-        utt.lang = bnVoice.lang;
-        utt.rate = 1.03;
-        utt.pitch = 1.04;
-        utt.volume = volume;
-        utt.onend = () => this.setVoiceDucking(false);
-        utt.onerror = () => this.setVoiceDucking(false);
-        window.speechSynthesis.speak(utt);
-        return true;
-      }
-      return false;
-    } catch {
-      this.setVoiceDucking(false);
-      return false;
-    }
+    // Victory speech runs directly through BengaliSpeechGenerator -> BengaliVoiceManager
+    // so Original Sweet Voice is preserved with zero OS/robotic TTS substitution.
+    return false;
   }
 
   stopVoice(): void {
     this.setVoiceDucking(false);
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        // ignore
-      }
-    }
+    this.gameplayStopHandler?.();
   }
 }
 

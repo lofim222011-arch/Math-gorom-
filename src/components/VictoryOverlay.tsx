@@ -437,15 +437,21 @@ export function VictoryOverlay({
   const speechStatusLabel = (() => {
     if (isThinking) return null;
     if (isMuted || speech.status === 'muted') return 'ভয়েস মিউট করা';
-    if (speech.status === 'generating') return 'বাংলা ভয়েস তৈরি হচ্ছে...';
+    if (speech.status === 'generating') return 'অরিজিনাল সুইট ভয়েস লোড হচ্ছে...';
     if (speech.status === 'playing') {
-      return speech.engineUsed === 'gemini_tts' ? 'AI বাংলা ভয়েসে বলছে' : 'বাংলা ভয়েসে বলছে';
+      if (speech.engineUsed === 'sweet_voice_cached') {
+        return 'অফলাইন ক্যাশড সুইট ভয়েসে বলছে';
+      }
+      if (speech.engineUsed === 'bundled_prerecorded_sweet') {
+        return 'অফলাইন প্রিরেকর্ডেড সুইট ভয়েসে বলছে';
+      }
+      return 'অরিজিনাল সুইট ভয়েসে বলছে';
     }
     if (speech.status === 'ready' && speech.isAudioVerified) {
-      return 'ভয়েস প্রস্তুত — আবার শুনতে ক্লিক কর';
+      return 'অরিজিনাল সুইট ভয়েস প্রস্তুত — আবার শুনতে ক্লিক কর';
     }
     if (speech.status === 'unavailable') {
-      return speech.errorMessage || 'বাংলা ভয়েস অডিও অনুপলব্ধ';
+      return speech.errorMessage || 'অরিজিনাল সুইট ভয়েস অডিও এই মুহূর্তে অফলাইনে নেই';
     }
     return null;
   })();
@@ -540,7 +546,7 @@ export function VictoryOverlay({
           <div className="flex-1 min-w-0 w-full flex flex-col gap-2.5 text-center sm:text-left">
             <div
               className={`rounded-xl px-4 py-3 border transition-colors duration-300 ${
-                generated?.source === 'gemini_ai'
+                generated?.source === 'local_ai'
                   ? 'bg-[#ff2e4c]/12 border-[#ff2e4c]/45'
                   : 'bg-white/6 border-white/14'
               }`}
@@ -604,7 +610,7 @@ export function VictoryOverlay({
                         <span>{speechStatusLabel}</span>
                       </span>
                     )}
-                    {generated?.source === 'offline_fallback' && generated.unavailableReason && (
+                    {generated?.source === 'local_dialogue_fallback' && generated.unavailableReason && (
                       <span className="text-amber-300/85">{generated.unavailableReason}</span>
                     )}
                   </div>

@@ -1,6 +1,7 @@
 import type { VictoryCharacterReaction, VoiceLanguageMode } from '../types';
 import {
   bengaliVoiceManager,
+  type OfflineVoiceEngineUsed,
   type VoicePlaybackState,
   type VoicePlaybackStatus,
 } from '../voice/BengaliVoiceManager';
@@ -15,13 +16,12 @@ export type SpeechPlaybackStatus =
 
 export interface SpeechEngineState {
   status: SpeechPlaybackStatus;
-  engineUsed: 'gemini_tts' | 'native_bn_tts' | 'none';
+  engineUsed: OfflineVoiceEngineUsed;
   isAudioVerified: boolean;
   errorMessage: string | null;
 }
 
 function mapManagerState(vmState: VoicePlaybackState): SpeechEngineState {
-  // Only expose Victory-owned or shared verified status cleanly
   if (vmState.owner && vmState.owner !== 'victory') {
     return {
       status: bengaliVoiceManager.isMuted() ? 'muted' : 'idle',
@@ -33,20 +33,19 @@ function mapManagerState(vmState: VoicePlaybackState): SpeechEngineState {
 
   let mappedStatus: SpeechPlaybackStatus = 'idle';
   const rawStatus: VoicePlaybackStatus = vmState.status;
-  if (rawStatus === 'generating' || rawStatus === 'playing' || rawStatus === 'ready' || rawStatus === 'muted' || rawStatus === 'unavailable') {
+  if (
+    rawStatus === 'generating' ||
+    rawStatus === 'playing' ||
+    rawStatus === 'ready' ||
+    rawStatus === 'muted' ||
+    rawStatus === 'unavailable'
+  ) {
     mappedStatus = rawStatus;
   }
 
-  const mappedEngine: SpeechEngineState['engineUsed'] =
-    vmState.engineUsed === 'gemini_tts'
-      ? 'gemini_tts'
-      : vmState.engineUsed === 'native_bn_tts' || vmState.engineUsed === 'native_en_tts'
-        ? 'native_bn_tts'
-        : 'none';
-
   return {
     status: mappedStatus,
-    engineUsed: mappedEngine,
+    engineUsed: vmState.engineUsed,
     isAudioVerified: vmState.isAudioVerified,
     errorMessage: vmState.errorMessage,
   };
@@ -54,14 +53,15 @@ function mapManagerState(vmState: VoicePlaybackState): SpeechEngineState {
 
 /**
  * BengaliSpeechGenerator:
- * Victory Troll System adapter backed 100% by the centralized BengaliVoiceManager,
- * guaranteeing the exact same voice identity, model, and audio pipeline as the Home Screen.
+ * Victory Troll System adapter backed 100% by the centralized offline BengaliVoiceManager,
+ * guaranteeing the exact same voice identity, bundled voice assets, and audio pipeline as the Home Screen.
  */
 export class BengaliSpeechGenerator {
   private cachedText = '';
   private cachedEmotion: VictoryCharacterReaction = 'victory';
   private cachedLang: VoiceLanguageMode = 'bn';
   private cachedVolume = 0.85;
+  private cachedFallbackAssetId: string | null = 'surp_whoa';
 
   subscribe(fn: (state: SpeechEngineState) => void): () => void {
     return bengaliVoiceManager.subscribe((vmState) => {
@@ -104,16 +104,19 @@ export class BengaliSpeechGenerator {
     language: VoiceLanguageMode;
     volume: number;
     muted: boolean;
+    fallbackAssetId?: string | null;
     signal?: AbortSignal;
   }): Promise<boolean> {
     this.cachedText = opts.text;
     this.cachedEmotion = opts.emotion;
     this.cachedLang = opts.language;
     this.cachedVolume = opts.volume;
+    this.cachedFallbackAssetId = opts.fallbackAssetId ?? this.cachedFallbackAssetId ?? 'surp_whoa';
 
     return bengaliVoiceManager.speak({
       owner: 'victory',
       text: opts.text,
+      fallbackAssetId: this.cachedFallbackAssetId,
       emotion: opts.emotion,
       language: opts.language,
       volume: opts.volume,
@@ -135,6 +138,7 @@ export class BengaliSpeechGenerator {
       language: opts.language || this.cachedLang,
       volume: opts.volume ?? this.cachedVolume,
       muted: false,
+      fallbackAssetId: this.cachedFallbackAssetId,
     });
   }
 }

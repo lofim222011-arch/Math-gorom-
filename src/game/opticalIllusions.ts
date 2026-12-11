@@ -14,6 +14,8 @@ export interface PlatformVisualTransform {
   shadowOffsetX: number;
   shadowOffsetY: number;
   preWarningGlow: number;
+  deceptiveCrumbleWarning: boolean;
+  fakeMovingRailSpan: number;
   illusionTag?: OpticalIllusionType;
 }
 
@@ -40,6 +42,7 @@ export interface FalseExitVisual {
   h: number;
   dissolved: boolean;
   dissolveAlpha: number;
+  isFakeFinishRibbon?: boolean;
 }
 
 export interface OpticalIllusionFrameSnapshot {
@@ -85,6 +88,11 @@ export const ALL_OPTICAL_ILLUSION_TYPES: readonly OpticalIllusionType[] = [
   'perspective_rotation',
   'shadow_movement',
   'visual_scale',
+  'fake_moving_platform',
+  'deceptive_anim',
+  'platform_resizing',
+  'fake_finish_effect',
+  'illusion_transition',
 ] as const;
 
 export const ILLUSION_LABELS_BN: Record<OpticalIllusionType, string> = {
@@ -100,16 +108,22 @@ export const ILLUSION_LABELS_BN: Record<OpticalIllusionType, string> = {
   perspective_rotation: 'কাত হওয়া দুনিয়া',
   shadow_movement: 'চলমান ছায়া',
   visual_scale: 'সংকোচন-প্রসারণ ভ্রম',
+  fake_moving_platform: 'নকল চলন্ত প্ল্যাটফর্ম',
+  deceptive_anim: 'ধোঁকাবাজ অ্যানিমেশন',
+  platform_resizing: 'প্ল্যাটফর্ম রিসাইজ বিভ্রম',
+  fake_finish_effect: 'ভুয়া ফিনিশ লাইন ভ্রম',
+  illusion_transition: 'মায়াবী লেভেল ট্রানজিশন',
 };
 
 /**
- * Dedicated Optical Illusion Engine (X.4).
+ * Dedicated Optical Illusion Engine (X.4 + Extreme Prank Upgrade).
  * Strictly separated from collision geometry: computes visual-only transforms,
- * decoys, shadows, and vection cues WITHOUT ever mutating physics bounds.
+ * decoys, shadows, fake moving rails, resizing pulses, and vection cues WITHOUT ever corrupting physics bounds.
  */
 export class OpticalIllusionEngine {
   private activeIllusions: OpticalIllusionType[] = [];
   private targetPlatformIds = new Map<OpticalIllusionType, string[]>();
+  private tempInvisiblePlatformIds = new Set<string>();
   private perspectiveBridges: PerspectiveBridgeVisual[] = [];
   private duplicateGhosts: DuplicatePlatformGhost[] = [];
   private falseExits: FalseExitVisual[] = [];
@@ -122,6 +136,7 @@ export class OpticalIllusionEngine {
   reset(): void {
     this.activeIllusions = [];
     this.targetPlatformIds.clear();
+    this.tempInvisiblePlatformIds.clear();
     this.perspectiveBridges = [];
     this.duplicateGhosts = [];
     this.falseExits = [];
@@ -129,6 +144,13 @@ export class OpticalIllusionEngine {
     this.worldRotationRad = 0;
     this.bgVectionVx = 0;
     this.shadowSweepGlobalX = 0;
+  }
+
+  setTemporaryInvisiblePlatforms(ids: string[]): void {
+    this.tempInvisiblePlatformIds.clear();
+    for (const id of ids) {
+      this.tempInvisiblePlatformIds.add(id);
+    }
   }
 
   configureForAttempt(params: {
@@ -169,6 +191,8 @@ export class OpticalIllusionEngine {
         shadowOffsetX: 6,
         shadowOffsetY: 0,
         preWarningGlow: 0,
+        deceptiveCrumbleWarning: false,
+        fakeMovingRailSpan: 0,
       });
     }
 
@@ -200,11 +224,19 @@ export class OpticalIllusionEngine {
       assignTargets('fake_distance', solidMid, 2);
     }
     if (activeIllusions.includes('disappearing_visual')) {
-      // Only on solid platforms so player still sees real collision edges intermittently & stays fair!
       assignTargets('disappearing_visual', solidMid, 2);
     }
     if (activeIllusions.includes('visual_scale')) {
       assignTargets('visual_scale', solidMid, 2);
+    }
+    if (activeIllusions.includes('platform_resizing')) {
+      assignTargets('platform_resizing', solidMid, 3);
+    }
+    if (activeIllusions.includes('fake_moving_platform')) {
+      assignTargets('fake_moving_platform', solidMid, 2);
+    }
+    if (activeIllusions.includes('deceptive_anim')) {
+      assignTargets('deceptive_anim', solidMid, 3);
     }
     if (activeIllusions.includes('fake_safe_visual')) {
       const trapLike = eligibleMid.filter(
@@ -245,9 +277,12 @@ export class OpticalIllusionEngine {
       }
     }
 
-    // False exit visual: shimmering visual-only portal silhouette in mid-level
-    if (activeIllusions.includes('false_exit_visual') && solidMid.length > 0) {
-      const anchor = solidMid[Math.floor(solidMid.length * 0.55)];
+    // False exit visual or Fake Finish Line effect
+    if (
+      (activeIllusions.includes('false_exit_visual') || activeIllusions.includes('fake_finish_effect')) &&
+      solidMid.length > 0
+    ) {
+      const anchor = solidMid[Math.floor(solidMid.length * (activeIllusions.includes('fake_finish_effect') ? 0.68 : 0.55))];
       if (anchor && anchor.w >= 80) {
         this.falseExits.push({
           x: anchor.x + Math.round(anchor.w * 0.5) - 18,
@@ -256,6 +291,7 @@ export class OpticalIllusionEngine {
           h: 52,
           dissolved: false,
           dissolveAlpha: 1,
+          isFakeFinishRibbon: activeIllusions.includes('fake_finish_effect'),
         });
       }
     }
@@ -286,10 +322,10 @@ export class OpticalIllusionEngine {
 
     let falseExitDissolvedNow: FalseExitVisual | undefined;
 
-    // 1. Moving background vection speed
+    // 1. Moving background vection speed (unexpected directional drift)
     this.bgVectionVx =
       this.activeIllusions.includes('moving_background') && graphics.motionEffects && !graphics.performanceMode
-        ? Math.sin(time * 0.55) * 42 + 28
+        ? Math.sin(time * 0.65) * 56 + Math.cos(time * 1.35) * 28
         : 0;
 
     // 2. Subtle viewport perspective rotation (strictly visual camera tilt; physics axes stay untouched)
@@ -322,14 +358,38 @@ export class OpticalIllusionEngine {
       tr.shadowOffsetX = 6;
       tr.shadowOffsetY = 0;
       tr.preWarningGlow = 0;
+      tr.deceptiveCrumbleWarning = false;
+      tr.fakeMovingRailSpan = 0;
     }
 
-    // Apply per-illusion visual transforms
+    // Ensure temp-invisible platforms have a transform entry even if outside mid-pool
+    for (const pid of this.tempInvisiblePlatformIds) {
+      let tr = this.platformTransforms.get(pid);
+      if (!tr) {
+        tr = {
+          offsetX: 0,
+          offsetY: 0,
+          scaleX: 1,
+          scaleY: 1,
+          alpha: 1,
+          shadowOffsetX: 6,
+          shadowOffsetY: 0,
+          preWarningGlow: 0,
+          deceptiveCrumbleWarning: false,
+          fakeMovingRailSpan: 0,
+        };
+        this.platformTransforms.set(pid, tr);
+      }
+      const plat = platforms.find((p) => p.id === pid);
+      const dist = plat ? Math.hypot(playerX - (plat.x + plat.w / 2), playerY - plat.y) : 999;
+      // Fair proximity shimmer when close (< 90px), otherwise nearly invisible!
+      tr.alpha = dist < 90 ? 0.24 : 0.04;
+    }
+
     const fakeDepthIds = this.targetPlatformIds.get('fake_depth') ?? [];
     for (let i = 0; i < fakeDepthIds.length; i++) {
       const tr = this.platformTransforms.get(fakeDepthIds[i]);
       if (!tr) continue;
-      // Subtle parallax depth float without altering collision geometry
       tr.offsetX = Math.sin(camX * 0.012 + i * 1.3) * 4.5;
       tr.offsetY = Math.cos(time * 1.8 + i) * 2.5;
     }
@@ -356,17 +416,41 @@ export class OpticalIllusionEngine {
       const plat = platforms.find((p) => p.id === pid);
       if (!tr || !plat) continue;
       const dist = Math.abs(playerX - (plat.x + plat.w / 2));
-      // Smoothly converge to exact true position inside 135px so jumping precision is 100% honest!
       const blend = Math.max(0, Math.min(1, (dist - 120) / 140));
       tr.offsetX += Math.sin(time * 2.2 + i) * 7.5 * blend;
     }
 
+    // Fake Moving Platform: static platform visually oscillates & shows a ghost rail until approached closely
+    const fakeMoveIds = this.targetPlatformIds.get('fake_moving_platform') ?? [];
+    for (let i = 0; i < fakeMoveIds.length; i++) {
+      const pid = fakeMoveIds[i];
+      const tr = this.platformTransforms.get(pid);
+      const plat = platforms.find((p) => p.id === pid);
+      if (!tr || !plat) continue;
+      const dist = Math.abs(playerX - (plat.x + plat.w / 2));
+      const blend = Math.max(0, Math.min(1, (dist - 95) / 110));
+      tr.offsetX += Math.sin(time * 2.5 + i * 1.7) * 22 * blend;
+      tr.offsetY += Math.cos(time * 2.0 + i) * 4 * blend;
+      tr.fakeMovingRailSpan = 26;
+    }
+
+    // Deceptive Animation: solid platform mimics a shaking/cracking unstable trap visually without ever breaking
+    const deceptiveIds = this.targetPlatformIds.get('deceptive_anim') ?? [];
+    for (let i = 0; i < deceptiveIds.length; i++) {
+      const tr = this.platformTransforms.get(deceptiveIds[i]);
+      if (!tr) continue;
+      tr.deceptiveCrumbleWarning = true;
+      tr.offsetX += Math.sin(time * 32 + i * 2) * 1.4;
+      tr.offsetY += Math.cos(time * 28 + i) * 0.9;
+    }
+
     const disappIds = this.targetPlatformIds.get('disappearing_visual') ?? [];
     for (let i = 0; i < disappIds.length; i++) {
-      const tr = this.platformTransforms.get(disappIds[i]);
+      const pid = disappIds[i];
+      if (this.tempInvisiblePlatformIds.has(pid)) continue;
+      const tr = this.platformTransforms.get(pid);
       if (!tr) continue;
       const wave = Math.sin(time * 2.1 + i * 1.7);
-      // Visually fades down to 0.14 alpha periodically while remaining 100% solid!
       tr.alpha = wave < -0.15 ? 0.14 : 0.45 + (wave + 0.15) * 0.48;
     }
 
@@ -379,6 +463,16 @@ export class OpticalIllusionEngine {
       tr.scaleY = 1 - pulse * 0.09;
     }
 
+    // Unexpected Platform Resizing (dramatic width/height optical illusion pulse)
+    const resizeIds = this.targetPlatformIds.get('platform_resizing') ?? [];
+    for (let i = 0; i < resizeIds.length; i++) {
+      const tr = this.platformTransforms.get(resizeIds[i]);
+      if (!tr) continue;
+      const wave = Math.sin(time * 3.1 + i * 1.9);
+      tr.scaleX *= 1 + wave * 0.22;
+      tr.scaleY *= 1 - wave * 0.16;
+    }
+
     const fakeSafeIds = this.targetPlatformIds.get('fake_safe_visual') ?? [];
     for (let i = 0; i < fakeSafeIds.length; i++) {
       const tr = this.platformTransforms.get(fakeSafeIds[i]);
@@ -386,11 +480,11 @@ export class OpticalIllusionEngine {
       tr.preWarningGlow = 0.35 + Math.sin(time * 4.5 + i) * 0.25;
     }
 
-    // 4. False decorative exit dissolve check
+    // 4. False decorative exit / Fake Finish Line dissolve check
     for (const fe of this.falseExits) {
       if (!fe.dissolved) {
         const dist = Math.hypot(playerX - (fe.x + fe.w / 2), playerY - (fe.y + fe.h / 2));
-        if (dist < 76) {
+        if (dist < 78) {
           fe.dissolved = true;
           falseExitDissolvedNow = fe;
         }
